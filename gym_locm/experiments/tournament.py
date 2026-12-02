@@ -161,6 +161,7 @@ def run_matchup(
     drafter1.decks = [[[]] for _ in range(env.num_envs)]
     drafter2.decks = [[[]] for _ in range(env.num_envs)]
     alternatives = [[] for _ in range(env.num_envs)]
+    episode_starts = {drafter1: None, drafter2: None}
 
     # run the episodes
     while True:
@@ -180,7 +181,10 @@ def run_matchup(
 
                 new_observations.append(new_observation)
 
-            actions = current_drafter.act(new_observations)
+            actions = current_drafter.act(
+                new_observations, episode_start=episode_starts[current_drafter]
+            )
+            episode_starts[current_drafter] = np.zeros(env.num_envs, dtype=bool)
         else:
             actions = [current_drafter.act(observation) for observation in observations]
 
@@ -212,9 +216,13 @@ def run_matchup(
 
         # perform the action and get the outcome
         _, rewards, terminateds, truncateds, _ = env.step(actions)
-
-        if isinstance(current_drafter, agents.RLDraftAgent):
-            current_drafter.dones = np.logical_or(terminateds, truncateds)
+        dones = np.logical_or(terminateds, truncateds)
+        for d in (drafter1, drafter2):
+            episode_starts[d] = (
+                dones
+                if episode_starts[d] is None
+                else np.logical_or(episode_starts[d], dones)
+            )
 
         # update metrics
         for i in range(env.num_envs):

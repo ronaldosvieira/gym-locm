@@ -36,7 +36,7 @@ from gym_locm.agents.native_agent import (
     NativeDraftAgent,
     NativeConstructedAgent,
 )
-from gym_locm.agents.rl import RLDraftAgent, RLBattleAgent
+from gym_locm.agents.rl import RLAgent, RLDraftAgent, RLBattleAgent
 try:
     from gym_locm.agents.byterl import ByteRL, NoisyByteRL
 except ImportError:

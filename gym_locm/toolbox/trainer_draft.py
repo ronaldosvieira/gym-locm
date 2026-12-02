@@ -21,6 +21,7 @@ from gym_locm.agents import (
     Agent,
     MaxAttackDraftAgent,
     MaxAttackBattleAgent,
+    RLAgent,
     RLDraftAgent,
     RLBattleAgent,
 )
@@ -852,8 +853,10 @@ class Evaluator:
         # set agent role
         self.env.set_attr("play_first", play_first)
 
-        # reset the env
+        # reset the env and agent recurrent state
         observations = self.env.reset()
+        agent.reset()
+        dones = None
 
         # initialize metrics
         episodes_so_far = 0
@@ -865,12 +868,11 @@ class Evaluator:
         # run the episodes
         while True:
             # get the agent's action for all parallel envs
-            # todo: do this in a more elegant way
-            if isinstance(agent, RLDraftAgent):
-                actions = agent.act(observations)
-            elif isinstance(agent, RLBattleAgent):
+            if isinstance(agent, RLBattleAgent):
                 action_masks = self.env.env_method("action_masks")
-                actions = agent.act(observations, action_masks)
+                actions = agent.act(observations, episode_start=dones, action_masks=action_masks)
+            elif isinstance(agent, RLAgent):
+                actions = agent.act(observations, episode_start=dones)
             else:
                 observations = self.env.get_attr("state")
                 actions = [agent.act(observation) for observation in observations]

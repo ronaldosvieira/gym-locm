@@ -31,7 +31,7 @@ from wandb.integration.sb3 import WandbCallback
 
 from gymnasium.spaces import Space, Box, Dict
 from gym_locm import envs
-from gym_locm.agents import Agent, RLBattleAgent, RLDraftAgent
+from gym_locm.agents import Agent, RLAgent, RLBattleAgent, RLDraftAgent
 from gym_locm.envs import LOCMBattleSingleEnv
 from gym_locm.envs.battle import LOCMBattleSelfPlayEnv
 
@@ -1037,8 +1037,10 @@ class Evaluator:
         self.env.set_attr("play_first", play_first)
         self.env.set_attr("alternate_roles", alternate_roles)
 
-        # reset the env
+        # reset the env and agent recurrent state
         observations = self.env.reset()
+        agent.reset()
+        dones = None
 
         # initialize metrics
         episodes_so_far = 0
@@ -1067,11 +1069,8 @@ class Evaluator:
         ]
         while True:
             # get the agent's action for all parallel envs
-            # todo: do this in a more elegant way
-            if isinstance(agent, RLDraftAgent):
-                actions = agent.act(observations)
-            elif isinstance(agent, RLBattleAgent):
-                actions = agent.act(observations)
+            if isinstance(agent, RLAgent):
+                actions = agent.act(observations, episode_start=dones)
             else:
                 observations = self.env.get_attr("state")
                 actions = [agent.act(observation) for observation in observations]
