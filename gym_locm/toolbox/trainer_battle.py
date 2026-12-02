@@ -34,12 +34,26 @@ from gym_locm import envs
 from gym_locm.agents import Agent, RLAgent, RLBattleAgent, RLDraftAgent
 from gym_locm.envs import LOCMBattleSingleEnv
 from gym_locm.envs.battle import LOCMBattleSelfPlayEnv
+from gym_locm.envs.rewards import available_rewards
 
 verbose = True
 REALLY_BIG_INT = 1_000_000_000
 
 if verbose:
     logging.basicConfig(level=logging.DEBUG)
+
+
+_REWARD_CLASS_TO_NAME = {
+    cls: name.replace("-", "_") for name, cls in available_rewards.items()
+}
+
+
+def _get_reward_component_names(reward_functions) -> List[str]:
+    """Map instantiated RewardFunction objects to snake_case metric names."""
+    return [
+        _REWARD_CLASS_TO_NAME.get(type(fn), type(fn).__name__)
+        for fn in reward_functions
+    ]
 
 
 class TrainingSession:
@@ -296,6 +310,8 @@ class FixedAdversary(TrainingSession):
 
                     info["checkpoint"] = episodes_so_far
                     info[panel_name + "/mean_reward"] = results["mean_reward"]
+                    for comp_name, comp_val in results["mean_component_rewards"].items():
+                        info[f"{panel_name}/mean_reward_{comp_name}"] = comp_val
                     info[panel_name + "/win_rate"] = results["win_rate"]
                     info[panel_name + "/win_rate_1p"] = results["win_rate_1p"]
                     info[panel_name + "/win_rate_2p"] = results["win_rate_2p"]
@@ -599,6 +615,8 @@ class SelfPlay(TrainingSession):
 
                     info["checkpoint"] = episodes_so_far
                     info[panel_name + "/mean_reward"] = results["mean_reward"]
+                    for comp_name, comp_val in results["mean_component_rewards"].items():
+                        info[f"{panel_name}/mean_reward_{comp_name}"] = comp_val
                     info[panel_name + "/win_rate"] = results["win_rate"]
                     info[panel_name + "/win_rate_1p"] = results["win_rate_1p"]
                     info[panel_name + "/win_rate_2p"] = results["win_rate_2p"]
@@ -898,6 +916,8 @@ class FixedAndSelfPlayHybrid(TrainingSession):
 
                     info["checkpoint"] = episodes_so_far
                     info[panel_name + "/mean_reward"] = results["mean_reward"]
+                    for comp_name, comp_val in results["mean_component_rewards"].items():
+                        info[f"{panel_name}/mean_reward_{comp_name}"] = comp_val
                     info[panel_name + "/win_rate"] = results["win_rate"]
                     info[panel_name + "/win_rate_1p"] = results["win_rate_1p"]
                     info[panel_name + "/win_rate_2p"] = results["win_rate_2p"]
@@ -1043,11 +1063,17 @@ class Evaluator:
         dones = None
 
         # initialize metrics
+        reward_fns = self.env.get_attr("reward_functions", indices=[0])[0]
+        comp_names = _get_reward_component_names(reward_fns)
+
         episodes_so_far = 0
         episode_wins = [[] for _ in range(self.env.num_envs)]
         episode_wins_1p = [[] for _ in range(self.env.num_envs)]
         episode_wins_2p = [[] for _ in range(self.env.num_envs)]
         episode_rewards = [[0.0] for _ in range(self.env.num_envs)]
+        episode_component_rewards = [
+            [[0.0] * len(comp_names)] for _ in range(self.env.num_envs)
+        ]
         episode_health_diff = [[] for _ in range(self.env.num_envs)]
         episode_lengths = [[0] for _ in range(self.env.num_envs)]
         episode_turns = [[] for _ in range(self.env.num_envs)]
@@ -1085,6 +1111,8 @@ class Evaluator:
             # update metrics
             for i in range(self.env.num_envs):
                 episode_rewards[i][-1] += rewards[i]
+                for k, r in enumerate(infos[i]["raw_rewards"]):
+                    episode_component_rewards[i][-1][k] += r
                 episode_lengths[i][-1] += 1
 
                 if "turn_mana" in infos[i]:
@@ -1112,6 +1140,7 @@ class Evaluator:
                         episode_wins_2p[i].append(win)
 
                     episode_rewards[i].append(0.0)
+                    episode_component_rewards[i].append([0.0] * len(comp_names))
                     episode_lengths[i].append(0)
                     episode_turns[i].append(infos[i]["turn"])
                     episode_health_diff[i].append(infos[i]["health_diff"][roles[i]])
@@ -1132,6 +1161,9 @@ class Evaluator:
 
         # join all parallel metrics
         all_rewards = [reward for rewards in episode_rewards for reward in rewards[:-1]]
+        all_comp_rewards = [
+            comp for comps in episode_component_rewards for comp in comps[:-1]
+        ]
         all_lengths = [length for lengths in episode_lengths for length in lengths[:-1]]
         all_turns = [turn for turns in episode_turns for turn in turns]
         all_health_diff = [health for health_diffs in episode_health_diff for health in health_diffs]
@@ -1157,9 +1189,15 @@ class Evaluator:
         # cap any unsolicited additional episodes
         all_wins = all_wins[: self.episodes]
         all_rewards = all_rewards[: self.episodes]
+        all_comp_rewards = all_comp_rewards[: self.episodes]
         all_lengths = all_lengths[: self.episodes]
         all_turns = all_turns[: self.episodes]
         all_health_diff = all_health_diff[: self.episodes]
+
+        mean_component_rewards = {
+            name: (mean([c[k] for c in all_comp_rewards]) if all_comp_rewards else 0.0)
+            for k, name in enumerate(comp_names)
+        }
         
         # calculate derived means safely
         mean_turn_mana = mean(all_turn_mana) if all_turn_mana else 0.0
@@ -1180,6 +1218,7 @@ class Evaluator:
             win_rate_1p=win_rate_1p,
             win_rate_2p=win_rate_2p,
             mean_reward=mean(all_rewards),
+            mean_component_rewards=mean_component_rewards,
             ep_length=mean(all_lengths),
             battle_length=mean(all_turns),
             health_diff=mean(all_health_diff),
@@ -1252,11 +1291,22 @@ class RolloutEndLogger(BaseCallback):
             np.mean(rewards[:-1])
             for rewards in self.training_env.env_method("get_episode_rewards")
         ])
-        
-        if self.wandb_run:
-            log_name = "train_mean_reward"
 
-            self.wandb_run.log({log_name: train_mean_reward})
+        if self.wandb_run:
+            reward_fns = self.training_env.get_attr("reward_functions", indices=[0])[0]
+            comp_names = _get_reward_component_names(reward_fns)
+            all_comp_rewards = self.training_env.env_method(
+                "get_episode_component_rewards"
+            )
+
+            log_dict = {"train_mean_reward": train_mean_reward}
+            for k, comp_name in enumerate(comp_names):
+                log_dict[f"train_rewards/{comp_name}"] = np.mean([
+                    np.mean([ep_comp[k] for ep_comp in comp_rewards[:-1]])
+                    for comp_rewards in all_comp_rewards
+                ])
+
+            self.wandb_run.log(log_dict)
 
         self.rollout_logger.debug(
             f"Model trained for "
@@ -1267,6 +1317,7 @@ class RolloutEndLogger(BaseCallback):
         # reset training env rewards
         for i in range(self.training_env.num_envs):
             self.training_env.set_attr("rewards_single_player", [], indices=[i])
+            self.training_env.set_attr("component_rewards_single_player", [], indices=[i])
 
 
 def save_model_as_json(model, act_fun, path):

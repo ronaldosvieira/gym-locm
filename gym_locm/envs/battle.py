@@ -7,6 +7,12 @@ from gym_locm.envs.base_env import LOCMEnv
 from gym_locm.exceptions import GameIsEndedError, MalformedActionError, ActionError
 
 
+def _accumulate_raw_rewards(target: list[float], deltas) -> None:
+    """Add per-component step rewards in place into `target`."""
+    for idx, r in enumerate(deltas):
+        target[idx] += r
+
+
 class LOCMBattleEnv(LOCMEnv):
     metadata = {"render.modes": ["text", "native"]}
 
@@ -483,6 +489,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         self.battle_agent = battle_agent
         self.alternate_roles = alternate_roles
         self.rewards_single_player = []
+        self.component_rewards_single_player = []
 
         # reset the battle agent
         # if it was not already reset as a deck-building agent
@@ -536,6 +543,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
                 return self.reset(options=options)
 
         self.rewards_single_player.append(0.0)
+        self.component_rewards_single_player.append([0.0] * len(self.reward_functions))
 
         return self.encode_state(), info
 
@@ -546,6 +554,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         # do the action
         reward, terminated, truncated, info = super()._step_core(action)
         total_reward = reward
+        total_raw_rewards = list(info["raw_rewards"])
 
         was_invalid = info["invalid"]
 
@@ -558,6 +567,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
             try:
                 step_reward, terminated, truncated, info = super()._step_core(action)
                 total_reward += step_reward
+                _accumulate_raw_rewards(total_raw_rewards, info["raw_rewards"])
             except ActionError:
                 if action == last_opponent_action:
                     # opponent is repeating the same invalid action, raise exception to avoid infinite loop
@@ -566,6 +576,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
             last_opponent_action = action
 
         info["invalid"] = was_invalid
+        info["raw_rewards"] = tuple(total_raw_rewards)
         reward = total_reward
 
         try:
@@ -573,10 +584,20 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         except IndexError:
             self.rewards_single_player = [reward]
 
+        try:
+            _accumulate_raw_rewards(
+                self.component_rewards_single_player[-1], total_raw_rewards
+            )
+        except IndexError:
+            self.component_rewards_single_player = [list(total_raw_rewards)]
+
         return self.encode_state(), reward, terminated, truncated, info
 
     def get_episode_rewards(self):
         return self.rewards_single_player
+
+    def get_episode_component_rewards(self):
+        return self.component_rewards_single_player
 
     @property
     def play_first(self) -> bool:
@@ -614,6 +635,7 @@ class LOCMBattleSelfPlayEnv(LOCMBattleEnv):
         self.adversary_policy = adversary_policy
         self.alternate_roles = alternate_roles
         self.rewards_single_player = []
+        self.component_rewards_single_player = []
 
     def reset(
         self, *, seed: int | None = None, options: dict | None = None
@@ -650,6 +672,7 @@ class LOCMBattleSelfPlayEnv(LOCMBattleEnv):
                 return self.reset(seed=seed, options=options)
 
         self.rewards_single_player.append(0.0)
+        self.component_rewards_single_player.append([0.0] * len(self.reward_functions))
 
         return self.encode_state(), info
 
@@ -660,6 +683,7 @@ class LOCMBattleSelfPlayEnv(LOCMBattleEnv):
         # do the action
         reward, terminated, truncated, info = super()._step_core(action)
         total_reward = reward
+        total_raw_rewards = list(info["raw_rewards"])
 
         was_invalid = info["invalid"]
 
@@ -673,15 +697,18 @@ class LOCMBattleSelfPlayEnv(LOCMBattleEnv):
             try:
                 step_reward, terminated, truncated, info = super()._step_core(action)
                 total_reward += step_reward
+                _accumulate_raw_rewards(total_raw_rewards, info["raw_rewards"])
             except ActionError:
                 if action == last_opponent_action:
                     # opponent is repeating the same invalid action, pass the turn instead
                     step_reward, terminated, truncated, info = super()._step_core(0)
                     total_reward += step_reward
+                    _accumulate_raw_rewards(total_raw_rewards, info["raw_rewards"])
 
             last_opponent_action = action
 
         info["invalid"] = was_invalid
+        info["raw_rewards"] = tuple(total_raw_rewards)
         reward = total_reward
 
         try:
@@ -689,10 +716,20 @@ class LOCMBattleSelfPlayEnv(LOCMBattleEnv):
         except IndexError:
             self.rewards_single_player = [reward]
 
+        try:
+            _accumulate_raw_rewards(
+                self.component_rewards_single_player[-1], total_raw_rewards
+            )
+        except IndexError:
+            self.component_rewards_single_player = [list(total_raw_rewards)]
+
         return self.encode_state(), reward, terminated, truncated, info
 
     def get_episode_rewards(self):
         return self.rewards_single_player
+
+    def get_episode_component_rewards(self):
+        return self.component_rewards_single_player
 
     @property
     def play_first(self) -> bool:
