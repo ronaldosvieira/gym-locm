@@ -305,14 +305,10 @@ class LOCMRecurrentActorCriticPolicy(RecurrentActorCriticPolicy):
         latent_pi, lstm_states_pi = self._process_sequence(
             lstm_input, lstm_states.pi, episode_starts, self.lstm_actor
         )
-
-        # Re-use LSTM features but do not backpropagate for critic
-        latent_vf = latent_pi.detach()
         lstm_states_vf = (lstm_states_pi[0].detach(), lstm_states_pi[1].detach())
 
         features_pi = self._replace_lstm_output(dict(features), latent_pi, action_mask)
-        features_vf = self._replace_lstm_output(dict(features), latent_vf, action_mask)
-        latent_vf = self.mlp_extractor.forward_critic(features_vf)
+        latent_vf = self.mlp_extractor.forward_critic(features_pi)
         values = self.value_net(latent_vf)
 
         if self.mlp_extractor.is_autoregressive:
@@ -359,9 +355,8 @@ class LOCMRecurrentActorCriticPolicy(RecurrentActorCriticPolicy):
         latent_pi, _ = self._process_sequence(
             lstm_input, lstm_states, episode_starts, self.lstm_actor
         )
-        latent_vf = latent_pi.detach()
 
-        features = self._replace_lstm_output(features, latent_vf, action_mask)
+        features = self._replace_lstm_output(features, latent_pi, action_mask)
         latent_vf = self.mlp_extractor.forward_critic(features)
 
         return self.value_net(latent_vf)
@@ -379,13 +374,10 @@ class LOCMRecurrentActorCriticPolicy(RecurrentActorCriticPolicy):
         latent_pi, _ = self._process_sequence(
             lstm_input, lstm_states.pi, episode_starts, self.lstm_actor
         )
-        latent_vf = latent_pi.detach()
-
-        features_vf = self._replace_lstm_output(dict(features), latent_vf, action_mask)
-        latent_vf = self.mlp_extractor.forward_critic(features_vf)
-        values = self.value_net(latent_vf)
 
         features_pi = self._replace_lstm_output(dict(features), latent_pi, action_mask)
+        latent_vf = self.mlp_extractor.forward_critic(features_pi)
+        values = self.value_net(latent_vf)
 
         if self.mlp_extractor.is_autoregressive:
             log_prob, entropy = self.mlp_extractor.evaluate_autoregressive(features_pi, actions)
