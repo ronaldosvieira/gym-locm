@@ -188,6 +188,14 @@ def main(cfg: DictConfig):
         cr_final=float(cfg.get("clip_range_final", 0.0)),
     )
 
+    num_decks = cfg.get("num_decks", None)
+    if num_decks is not None:
+        num_decks = int(num_decks)
+        if num_decks < 1:
+            raise ValueError(f"num_decks must be >= 1, got {num_decks}")
+        if cfg.adversary.type != "fixed":
+            raise ValueError("num_decks is only supported for the fixed adversary")
+
     # Initialize and execute the chosen adversary scheme
     if cfg.adversary.type == "self-play":
         trainer = SelfPlay(
@@ -223,6 +231,7 @@ def main(cfg: DictConfig):
             cfg.concurrency,
             wandb_run=run,
             resume_episodes=resume_episodes,
+            num_decks=num_decks,
             **decay_params,
         )
     elif cfg.adversary.type == "hybrid":

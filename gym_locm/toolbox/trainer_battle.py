@@ -129,6 +129,7 @@ class FixedAdversary(TrainingSession):
         cr_final=0.0,
         wandb_run=None,
         resume_episodes=0,
+        num_decks=None,
     ):
         super(FixedAdversary, self).__init__(
             task, model_params, path, seed, wandb_run=wandb_run
@@ -136,6 +137,7 @@ class FixedAdversary(TrainingSession):
 
         # episodes already done by the run being resumed (0 for fresh runs)
         self.resume_episodes = resume_episodes
+        self.num_decks = num_decks
 
         # log start time
         start_time = time.perf_counter()
@@ -145,30 +147,54 @@ class FixedAdversary(TrainingSession):
         env = []
 
         env_class = LOCMBattleSingleEnv
+        deck_seeds = None
+        if num_decks is not None:
+            if seed is None:
+                raise ValueError("num_decks requires an integer seed.")
+            if num_decks < 1:
+                raise ValueError(f"num_decks must be >= 1, got {num_decks}.")
+            deck_seeds = [seed + k for k in range(num_decks)]
 
         for i in range(num_envs):
-            # no overlap between episodes at each concurrent env
-            if seed is not None:
-                current_seed = seed + (train_episodes // num_envs) * i
-                # skip the games already played before the interruption
-                current_seed += resume_episodes // num_envs
-            else:
-                current_seed = None
-
-            # create the env (bind current_seed by value so each worker gets its distinct seed)
-            env.append(
-                partial(
-                    env_class,
-                    seed=current_seed,
-                    play_first=role == "first",
-                    alternate_roles=role == "alternate",
-                    **env_params,
+            if deck_seeds is not None:
+                # fixed finite match pool with balanced paired (seed, play_first) epochs
+                env.append(
+                    partial(
+                        env_class,
+                        seed=deck_seeds,
+                        play_first=role == "first",
+                        alternate_roles=role == "alternate",
+                        paired_seed_schedule=True,
+                        shuffle_seed_pairs=True,
+                        schedule_seed=seed + 10_000_000 + i,
+                        **env_params,
+                    )
                 )
-            )
+            else:
+                # no overlap between episodes at each concurrent env
+                if seed is not None:
+                    current_seed = seed + (train_episodes // num_envs) * i
+                    # skip the games already played before the interruption
+                    current_seed += resume_episodes // num_envs
+                else:
+                    current_seed = None
+
+                # create the env (bind current_seed by value so each worker gets its distinct seed)
+                env.append(
+                    partial(
+                        env_class,
+                        seed=current_seed,
+                        play_first=role == "first",
+                        alternate_roles=role == "alternate",
+                        **env_params,
+                    )
+                )
 
         # wrap envs in a vectorized env (use SubprocVecEnv when num_envs > 1)
         vec_cls = SubprocVecEnv3 if num_envs > 1 else DummyVecEnv3
         self.env: VecEnv3 = vec_cls(env)
+        if deck_seeds is not None and resume_episodes > 0:
+            self.env.env_method("fast_forward_schedule", resume_episodes // num_envs)
         self._episodes_so_far = resume_episodes
 
         # initialize evaluator
@@ -178,6 +204,28 @@ class FixedAdversary(TrainingSession):
             Evaluator(task, e, eval_episodes, eval_seed, num_envs)
             for e in eval_env_params
         ]
+        self.eval_adversaries = [
+            repr(e["battle_agent"]) for e in eval_env_params
+        ]
+
+        if deck_seeds is not None:
+            # Add an in-distribution evaluator on the fixed training matches against the training opponent
+            max_train_eval_decks = max(1, eval_episodes // 2 if role == "alternate" else eval_episodes)
+            train_eval_seeds = deck_seeds[: min(len(deck_seeds), max_train_eval_decks)]
+            train_eval_episodes = len(train_eval_seeds) * (2 if role == "alternate" else 1)
+            train_adv_name = repr(env_params["battle_agent"])
+            self.evaluators.append(
+                Evaluator(
+                    task,
+                    env_params,
+                    train_eval_episodes,
+                    None,
+                    num_envs,
+                    seed_list=train_eval_seeds,
+                    panel_name=f"eval_train_decks_vs_{train_adv_name}",
+                )
+            )
+            self.eval_adversaries.append(f"{train_adv_name} (train decks)")
 
         # build the model
         self.logger.debug("Building the model...")
@@ -196,9 +244,6 @@ class FixedAdversary(TrainingSession):
         self.eval_episodes = eval_episodes
         self.num_evals = num_evals
         self.eval_frequency = train_episodes / num_evals
-        self.eval_adversaries = [
-            repr(e["battle_agent"]) for e in eval_env_params
-        ]
         self.role = role
 
         # decay schedule params (episode-based, applied in _training_callback)
@@ -267,7 +312,7 @@ class FixedAdversary(TrainingSession):
             for evaluator, eval_adversary in zip(
                 self.evaluators, self.eval_adversaries
             ):
-                if evaluator.seed is not None:
+                if evaluator.seed_list is None and evaluator.seed is not None:
                     evaluator.seed = self.seed + self.train_episodes
 
                 results = evaluator.run(
@@ -304,7 +349,7 @@ class FixedAdversary(TrainingSession):
 
                 # upload stats to wandb, if enabled
                 if self.wandb_run:
-                    panel_name = f"eval_vs_{eval_adversary}"
+                    panel_name = evaluator.panel_name or f"eval_vs_{eval_adversary}"
 
                     info = dict()
 
@@ -572,7 +617,7 @@ class SelfPlay(TrainingSession):
             for evaluator, eval_adversary in zip(
                 self.evaluators, self.eval_adversaries
             ):
-                if evaluator.seed is not None:
+                if evaluator.seed_list is None and evaluator.seed is not None:
                     evaluator.seed = self.seed + self.train_episodes
 
                 results = evaluator.run(
@@ -609,7 +654,7 @@ class SelfPlay(TrainingSession):
 
                 # upload stats to wandb, if enabled
                 if self.wandb_run:
-                    panel_name = f"eval_vs_{eval_adversary}"
+                    panel_name = evaluator.panel_name or f"eval_vs_{eval_adversary}"
 
                     info = dict()
 
@@ -873,7 +918,7 @@ class FixedAndSelfPlayHybrid(TrainingSession):
             for evaluator, eval_adversary in zip(
                 self.evaluators, self.eval_adversaries
             ):
-                if evaluator.seed is not None:
+                if evaluator.seed_list is None and evaluator.seed is not None:
                     evaluator.seed = self.seed + self.train_episodes
 
                 results = evaluator.run(
@@ -910,7 +955,7 @@ class FixedAndSelfPlayHybrid(TrainingSession):
 
                 # upload stats to wandb, if enabled
                 if self.wandb_run:
-                    panel_name = f"eval_vs_{eval_adversary}"
+                    panel_name = evaluator.panel_name or f"eval_vs_{eval_adversary}"
 
                     info = dict()
 
@@ -1004,7 +1049,16 @@ class FixedAndSelfPlayHybrid(TrainingSession):
 
 
 class Evaluator:
-    def __init__(self, task, env_params, episodes, seed, num_envs):
+    def __init__(
+        self,
+        task,
+        env_params,
+        episodes,
+        seed,
+        num_envs,
+        seed_list=None,
+        panel_name=None,
+    ):
         # log start time
         start_time = time.perf_counter()
 
@@ -1015,10 +1069,30 @@ class Evaluator:
         self.logger.debug("Initializing envs...")
 
         env_class = LOCMBattleSingleEnv
+        self.seed_list = list(seed_list) if seed_list is not None else None
+        self.panel_name = panel_name
 
-        self.env = [partial(env_class, **env_params) for _ in range(num_envs)]
+        if self.seed_list is not None:
+            eval_num_envs = 1 if len(self.seed_list) <= 16 else min(num_envs, len(self.seed_list))
+            self._seed_chunks = [
+                self.seed_list[i::eval_num_envs] for i in range(eval_num_envs)
+            ]
+            self.env = [
+                partial(
+                    env_class,
+                    seed=chunk,
+                    paired_seed_schedule=True,
+                    shuffle_seed_pairs=False,
+                    **env_params,
+                )
+                for chunk in self._seed_chunks
+            ]
+            vec_cls = SubprocVecEnv3 if eval_num_envs > 1 else DummyVecEnv3
+        else:
+            self._seed_chunks = None
+            self.env = [partial(env_class, **env_params) for _ in range(num_envs)]
+            vec_cls = SubprocVecEnv3 if num_envs > 1 else DummyVecEnv3
 
-        vec_cls = SubprocVecEnv3 if num_envs > 1 else DummyVecEnv3
         self.env: VecEnv3 = vec_cls(self.env)
 
         # save parameters
@@ -1045,13 +1119,22 @@ class Evaluator:
         the `mean_length` and the `action_histogram` of the evaluation episodes.
         """
         # set appropriate seeds
-        if self.seed is not None:
-            for i in range(self.env.num_envs):
-                current_seed = self.seed
-                current_seed += (self.episodes // self.env.num_envs) * i
-                current_seed -= 1  # resetting the env increases the seed by one
+        if self._seed_chunks is not None:
+            for i, chunk in enumerate(self._seed_chunks):
+                self.env.env_method("seed", chunk, indices=[i])
+            target_per_env = [
+                len(chunk) * (2 if alternate_roles else 1)
+                for chunk in self._seed_chunks
+            ]
+        else:
+            target_per_env = None
+            if self.seed is not None:
+                for i in range(self.env.num_envs):
+                    current_seed = self.seed
+                    current_seed += (self.episodes // self.env.num_envs) * i
+                    current_seed -= 1  # resetting the env increases the seed by one
 
-                self.env.env_method("seed", current_seed, indices=[i])
+                    self.env.env_method("seed", current_seed, indices=[i])
 
         # set agent role
         self.env.set_attr("play_first", play_first)
@@ -1101,15 +1184,15 @@ class Evaluator:
                 observations = self.env.get_attr("state")
                 actions = [agent.act(observation) for observation in observations]
 
-            # update the action histogram
-            for action in actions:
-                action_histogram[action] += 1
-
             # perform the action and get the outcome
             observations, rewards, dones, infos = self.env.step(actions)
 
             # update metrics
             for i in range(self.env.num_envs):
+                if target_per_env is not None and len(episode_wins[i]) >= target_per_env[i]:
+                    continue
+
+                action_histogram[actions[i]] += 1
                 episode_rewards[i][-1] += rewards[i]
                 for k, r in enumerate(infos[i]["raw_rewards"]):
                     episode_component_rewards[i][-1][k] += r
@@ -1150,13 +1233,19 @@ class Evaluator:
                     episode_favorable_trades[i].append(0)
                     episode_skipped_dominant_actions[i].append(0)
 
-                    if alternate_roles:
+                    if target_per_env is not None:
+                        next_pf = self.env.get_attr("play_first", indices=[i])[0]
+                        roles[i] = 0 if next_pf else 1
+                    elif alternate_roles:
                         roles[i] = 1 - roles[i]
 
                     episodes_so_far += 1
 
             # check exiting condition
-            if episodes_so_far >= self.episodes:
+            if target_per_env is not None:
+                if all(len(episode_wins[i]) >= target_per_env[i] for i in range(self.env.num_envs)):
+                    break
+            elif episodes_so_far >= self.episodes:
                 break
 
         # join all parallel metrics

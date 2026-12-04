@@ -12,6 +12,7 @@ defaults:
 version: "1.5"
 task: "battle"
 seed: 42
+num_decks: null
 train_episodes: 150000
 eval_episodes: 50
 num_evals: 150
