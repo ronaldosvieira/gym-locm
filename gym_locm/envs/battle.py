@@ -475,6 +475,9 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         deck_building_agents=(RandomDraftAgent(), RandomDraftAgent()),
         play_first=True,
         alternate_roles=False,
+        paired_seed_schedule: bool = False,
+        shuffle_seed_pairs: bool = True,
+        schedule_seed: int | None = None,
         **kwargs,
     ):
         # init the env
@@ -491,10 +494,68 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         self.rewards_single_player = []
         self.component_rewards_single_player = []
 
+        # optional paired (seed, play_first) scheduling for finite seed lists
+        self.paired_seed_schedule = paired_seed_schedule
+        self.shuffle_seed_pairs = shuffle_seed_pairs
+        self._schedule_seed = schedule_seed
+        self._schedule_rng = np.random.default_rng(schedule_seed)
+        self._seed_pairs: list[tuple[int, bool]] = []
+        self._seed_pair_index = 0
+        self._seed_pairs_alternate_roles = alternate_roles
+
         # reset the battle agent
         # if it was not already reset as a deck-building agent
         if self.battle_agent not in self.deck_building_agents:
             self.battle_agent.reset()
+
+    def seed(self, seed=None):
+        """Sets a seed (or list of seeds) for random choices in the game."""
+        # Preserve finite seed list if SB3's BaseAlgorithm.set_random_seed calls env.seed(int).
+        if self.paired_seed_schedule and self._seed_list is not None and not isinstance(seed, (list, tuple)):
+            return
+        super().seed(seed)
+        self._seed_pairs = []
+        self._seed_pair_index = 0
+        if self.paired_seed_schedule and not self.shuffle_seed_pairs:
+            self._schedule_rng = np.random.default_rng(self._schedule_seed)
+
+    def _reset_seed_pairs(self):
+        if self._seed_list is None:
+            self._seed_pairs = []
+            self._seed_pair_index = 0
+            return
+
+        if self.alternate_roles:
+            pairs = [(s, pf) for s in self._seed_list for pf in (True, False)]
+        else:
+            pairs = [(s, self.play_first) for s in self._seed_list]
+
+        if self.shuffle_seed_pairs:
+            perm = self._schedule_rng.permutation(len(pairs))
+            pairs = [pairs[int(idx)] for idx in perm]
+
+        self._seed_pairs = pairs
+        self._seed_pair_index = 0
+        self._seed_pairs_alternate_roles = self.alternate_roles
+
+    def _next_seed_pair(self) -> tuple[int, bool]:
+        if (
+            not self._seed_pairs
+            or self._seed_pair_index >= len(self._seed_pairs)
+            or self._seed_pairs_alternate_roles != self.alternate_roles
+        ):
+            self._reset_seed_pairs()
+
+        pair = self._seed_pairs[self._seed_pair_index]
+        self._seed_pair_index += 1
+        return pair
+
+    def fast_forward_schedule(self, n_episodes: int):
+        """Advance the paired seed schedule by n_episodes (used on training resume)."""
+        if not (self.paired_seed_schedule and self._seed_list is not None):
+            return
+        for _ in range(max(0, int(n_episodes))):
+            self._next_seed_pair()
 
     def reset(
         self, *, seed: int | None = None, options: dict | None = None
@@ -503,49 +564,72 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         Resets the environment.
         The game is put into its initial state and all agents are reset.
         """
-        if self.alternate_roles:
-            self.play_first = not self.play_first
+        max_retries = 100
+        explicit_seed = seed
 
-        # reset what is needed
-        info = super()._reset_core(seed=seed, options=options)
+        for _ in range(max_retries):
+            use_paired = self.paired_seed_schedule and self._seed_list is not None
 
-        # also reset the battle agent
-        # if it was not already reset as a deck-building agent
-        if self.battle_agent not in self.deck_building_agents:
-            self.battle_agent.reset()
+            if use_paired:
+                if isinstance(explicit_seed, (list, tuple)):
+                    self.seed(explicit_seed)
+                explicit_seed = None
 
-        # if playing second, have first player play
-        last_opponent_action = None
+                match_seed, pf = self._next_seed_pair()
+                self.play_first = pf
 
-        if not self.play_first:
-            while (
-                self.state.current_player.id != PlayerOrder.SECOND
-                and self.state.winner is None
-            ):
-                action = self.battle_agent.act(self.state)
-
+                saved_list = self._seed_list
+                self._seed_list = [match_seed]
                 try:
-                    super()._step_core(action)
-                except ActionError:
-                    if action == last_opponent_action:
-                        # opponent is repeating the same invalid action, raise exception to avoid infinite loop
-                        raise Exception(f"Opponent is repeating the same invalid action: {action}.")
-
-                last_opponent_action = action
-
-            # in case the opponent manages to win on its first turn, discard the match and start another
-            # (keeping the same role, so that alternating roles stay balanced)
-            if self.state.winner is not None:
+                    info = super()._reset_core(seed=None, options=options)
+                finally:
+                    self._seed_list = saved_list
+            else:
                 if self.alternate_roles:
                     self.play_first = not self.play_first
 
-                # retry without an explicit seed: the env advances its own seed on each reset
-                return self.reset(options=options)
+                info = super()._reset_core(seed=explicit_seed, options=options)
+                explicit_seed = None
 
-        self.rewards_single_player.append(0.0)
-        self.component_rewards_single_player.append([0.0] * len(self.reward_functions))
+            # also reset the battle agent
+            # if it was not already reset as a deck-building agent
+            if self.battle_agent not in self.deck_building_agents:
+                self.battle_agent.reset()
 
-        return self.encode_state(), info
+            # if playing second, have first player play
+            last_opponent_action = None
+
+            if not self.play_first:
+                while (
+                    self.state.current_player.id != PlayerOrder.SECOND
+                    and self.state.winner is None
+                ):
+                    action = self.battle_agent.act(self.state)
+
+                    try:
+                        super()._step_core(action)
+                    except ActionError:
+                        if action == last_opponent_action:
+                            # opponent is repeating the same invalid action, raise exception to avoid infinite loop
+                            raise Exception(f"Opponent is repeating the same invalid action: {action}.")
+
+                    last_opponent_action = action
+
+                # in case the opponent manages to win on its first turn, discard the match and start another
+                # (keeping the same role, so that alternating roles stay balanced)
+                if self.state.winner is not None:
+                    if not use_paired and self.alternate_roles:
+                        self.play_first = not self.play_first
+                    continue
+
+            self.rewards_single_player.append(0.0)
+            self.component_rewards_single_player.append([0.0] * len(self.reward_functions))
+
+            return self.encode_state(), info
+
+        raise RuntimeError(
+            f"Opponent won on turn 1 in {max_retries} consecutive reset attempts."
+        )
 
     def step(self, action) -> tuple[np.array, float, bool, bool, dict]:
         """Makes an action in the game."""
