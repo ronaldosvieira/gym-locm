@@ -1,3 +1,4 @@
+import copy
 from functools import partial
 import json
 import logging
@@ -214,10 +215,14 @@ class FixedAdversary(TrainingSession):
             train_eval_seeds = deck_seeds[: min(len(deck_seeds), max_train_eval_decks)]
             train_eval_episodes = len(train_eval_seeds) * (2 if role == "alternate" else 1)
             train_adv_name = repr(env_params["battle_agent"])
+            # Deep-copy stateful battle_agent (e.g. ByteRL LSTM/card_set) so eval never mutates training episode state
+            train_eval_env_params = dict(env_params)
+            train_eval_env_params["battle_agent"] = copy.deepcopy(env_params["battle_agent"])
+            train_eval_env_params["battle_agent"].reset()
             self.evaluators.append(
                 Evaluator(
                     task,
-                    env_params,
+                    train_eval_env_params,
                     train_eval_episodes,
                     None,
                     num_envs,

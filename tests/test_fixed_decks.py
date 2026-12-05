@@ -3,6 +3,7 @@
 Run with: pytest tests/test_fixed_decks.py tests/test_resume.py tests/test_rewards.py -v
 """
 from collections import Counter
+from functools import partial
 import os
 import shutil
 
@@ -310,4 +311,89 @@ def test_hydra_sweep_interpolation_and_dual_eval_smoke(monkeypatch):
         saved = sorted(int(f[:-4]) for f in os.listdir(full) if f.endswith(".zip"))
         assert saved == [0, 6, 12]
     finally:
+        shutil.rmtree(full, ignore_errors=True)
+
+
+def test_train_decks_evaluator_isolates_battle_agent_state():
+    """eval_train_decks evaluator must not share or mutate training env's battle_agent state."""
+    rel = "gym_locm/experiments/papers/dissertation/runs/_test_isolated_eval"
+    full = os.path.join(REPO_ROOT, rel)
+    shutil.rmtree(full, ignore_errors=True)
+
+    deck_agent = agents.ByteRL()
+    opp_agent = agents.ByteRL()
+    env_params = dict(
+        battle_agent=opp_agent,
+        deck_building_agents=(deck_agent, deck_agent),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+    )
+    model_builder = partial(
+        build_network,
+        feature_extractor="simple",
+        actor_critic="simple",
+    )
+    model_params = dict(
+        neurons=32,
+        layers=1,
+        activation="relu",
+        n_steps=64,
+        nminibatches=64,
+        noptepochs=1,
+        cliprange=0.2,
+        vf_coef=1.0,
+        ent_coef=0.005,
+        learning_rate=1e-3,
+        compile_model=False,
+    )
+
+    trainer = None
+    try:
+        trainer = FixedAdversary(
+            task="battle",
+            model_builder=model_builder,
+            model_params=model_params,
+            env_params=env_params,
+            eval_env_params=[],
+            train_episodes=10,
+            eval_episodes=4,
+            num_evals=1,
+            role="alternate",
+            path=rel,
+            seed=26694059,
+            num_envs=1,
+            wandb_run=None,
+            num_decks=4,
+        )
+
+        train_env = trainer.env.envs[0]
+        train_eval = trainer.evaluators[-1]
+        eval_env = train_eval.env.envs[0]
+
+        assert train_env.battle_agent is not eval_env.battle_agent
+        assert train_env.battle_agent.agent is not eval_env.battle_agent.agent
+
+        # Reset training env until playing second so opp_agent plays Turn 1 and populates state
+        while True:
+            train_env.reset()
+            if not train_env.play_first:
+                break
+
+        hs_before = train_env.battle_agent.agent._bt_hs_new.copy()
+        intf_before = train_env.battle_agent.agent.intf
+        card_set_before = intf_before.card_set.copy()
+
+        train_eval.run(_DeterministicMaskAgent(), play_first=False, alternate_roles=True)
+
+        assert train_env.battle_agent.agent.intf is intf_before
+        assert np.array_equal(train_env.battle_agent.agent.intf.card_set, card_set_before)
+        assert np.array_equal(train_env.battle_agent.agent._bt_hs_new, hs_before)
+    finally:
+        if trainer is not None:
+            trainer.env.close()
+            for ev in trainer.evaluators:
+                ev.close()
         shutil.rmtree(full, ignore_errors=True)
