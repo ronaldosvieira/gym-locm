@@ -17,7 +17,8 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 import gym_locm
 from gym_locm import agents
 from gym_locm.agents import RLBattleAgent
-from gym_locm.envs.battle import LOCMBattleSingleEnv
+from gym_locm.engine import Action, ActionType, State
+from gym_locm.envs.battle import LOCMBattleEnv, LOCMBattleSingleEnv
 from gym_locm.experiments.papers.dissertation import train as train_module
 from gym_locm.toolbox import trainer_battle
 from gym_locm.toolbox.networks import build_network
@@ -397,3 +398,362 @@ def test_train_decks_evaluator_isolates_battle_agent_state():
             for ev in trainer.evaluators:
                 ev.close()
         shutil.rmtree(full, ignore_errors=True)
+
+
+def _draft_with_byterl(pool_seed: int, battle_seed=None) -> State:
+    kwargs = dict(
+        seed=pool_seed,
+        items=True,
+        version="1.5",
+        deck_building_kwargs=dict(k=120, n=30),
+    )
+    if battle_seed is not None:
+        kwargs["battle_seed"] = battle_seed
+    state = State(**kwargs)
+    byterl = agents.ByteRL()
+    while not state.deck_building_phase.ended:
+        state.act(byterl.act(state))
+    return state
+
+
+def test_state_battle_seed_fixes_pool_and_decks_but_varies_shuffle():
+    """State(seed, battle_seed) keeps pool and ByteRL decks identical while changing shuffle."""
+    s1 = _draft_with_byterl(26694059, battle_seed=101)
+    s2 = _draft_with_byterl(26694059, battle_seed=202)
+    s_none = _draft_with_byterl(26694059, battle_seed=None)
+    s_default = State(seed=26694059, items=True, version="1.5", deck_building_kwargs=dict(k=120, n=30))
+    b_def = agents.ByteRL()
+    while not s_default.deck_building_phase.ended:
+        s_default.act(b_def.act(s_default))
+
+    # Identical 120-card pool and 30-card drafted deck multisets
+    pool_1 = [c.id for c in s1.deck_building_phase._constructed_cards]
+    pool_2 = [c.id for c in s2.deck_building_phase._constructed_cards]
+    pool_none = [c.id for c in s_none.deck_building_phase._constructed_cards]
+    assert pool_1 == pool_2 == pool_none
+
+    for pid in (0, 1):
+        multiset_1 = sorted(c.id for c in s1.players[pid].deck + s1.players[pid].hand)
+        multiset_2 = sorted(c.id for c in s2.players[pid].deck + s2.players[pid].hand)
+        multiset_none = sorted(c.id for c in s_none.players[pid].deck + s_none.players[pid].hand)
+        assert len(multiset_1) == 30
+        assert multiset_1 == multiset_2 == multiset_none
+
+    # Distinct battle_seeds produce distinct draw orders
+    order_1 = ([c.id for c in s1.players[0].hand], [c.id for c in s1.players[0].deck])
+    order_2 = ([c.id for c in s2.players[0].hand], [c.id for c in s2.players[0].deck])
+    assert order_1 != order_2
+
+    # battle_seed=None preserves exact legacy behavior bit-for-bit
+    for pid in (0, 1):
+        assert [c.id for c in s_none.players[pid].hand] == [c.id for c in s_default.players[pid].hand]
+        assert [c.id for c in s_none.players[pid].deck] == [c.id for c in s_default.players[pid].deck]
+
+    # State.clone() preserves separated battle_rng, Phase.prepared, and Player drawn_cards/last_drawn
+    pre_a = State(seed=26694059, items=True, version="1.5", deck_building_kwargs=dict(k=120, n=30), battle_seed=303)
+    pre_b = pre_a.clone()
+    assert pre_b.battle_rng is not pre_b.rng
+    assert pre_b.battle_rng is not pre_a.battle_rng
+    assert pre_b.battle_phase.rng is pre_b.battle_rng
+    assert pre_b.deck_building_phase.rng is pre_b.rng
+    assert pre_a.battle_phase.rng is not pre_b.battle_phase.rng
+    assert pre_b.deck_building_phase.prepared is True
+
+    b1, b2 = agents.ByteRL(), agents.ByteRL()
+    while not pre_a.deck_building_phase.ended:
+        pre_a.act(b1.act(pre_a))
+    while not pre_b.deck_building_phase.ended:
+        pre_b.act(b2.act(pre_b))
+    for pid in (0, 1):
+        assert [c.id for c in pre_a.players[pid].hand] == [c.id for c in pre_b.players[pid].hand]
+        assert [c.id for c in pre_a.players[pid].deck] == [c.id for c in pre_b.players[pid].deck]
+
+    # Passing a turn on both original and battle-phase clone exercises str(), prepared, _draw(), and drawn_cards
+    battle_clone = pre_a.clone()
+    assert battle_clone.battle_phase.prepared is True
+    assert battle_clone.players[0].last_drawn == pre_a.players[0].last_drawn
+    assert len(battle_clone.players[0].drawn_cards) == len(pre_a.players[0].drawn_cards)
+    assert str(battle_clone) == str(pre_a)
+
+    pre_a.act(Action(ActionType.PASS))
+    pre_b.act(Action(ActionType.PASS))
+    battle_clone.act(Action(ActionType.PASS))
+    assert [c.id for c in battle_clone.players[1].hand] == [c.id for c in pre_a.players[1].hand]
+    assert [c.id for c in pre_b.players[1].hand] == [c.id for c in pre_a.players[1].hand]
+
+
+def test_paired_schedule_duplicate_bridge_shuffles_and_resume():
+    """Each epoch pairs (pool, True, b) and (pool, False, b) and fast-forwards identically."""
+    deck_agent = agents.ByteRL()
+    env = LOCMBattleSingleEnv(
+        battle_agent=agents.PassBattleAgent(),
+        deck_building_agents=(deck_agent, deck_agent),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+        seed=[26694059],
+        play_first=False,
+        alternate_roles=True,
+        paired_seed_schedule=True,
+        shuffle_seed_pairs=True,
+        schedule_seed=777,
+        battle_shuffle_seed=999,
+    )
+
+    records = []
+    for _ in range(6):
+        env.reset()
+        p0_all = sorted(c.id for c in env.state.players[0].deck + env.state.players[0].hand)
+        p1_all = sorted(c.id for c in env.state.players[1].deck + env.state.players[1].hand)
+        records.append(
+            (
+                env._seed,
+                env.play_first,
+                env._battle_seed,
+                [c.id for c in env.state.players[0].hand[:5]],
+                p0_all,
+                p1_all,
+            )
+        )
+
+    # Every epoch of 2 episodes pairs (True, b) and (False, b) with same opening cards and deck multiset
+    epoch_b_seeds = []
+    for ep_idx in range(0, 6, 2):
+        ep_a, ep_b = records[ep_idx], records[ep_idx + 1]
+        assert ep_a[0] == ep_b[0] == 26694059
+        assert {ep_a[1], ep_b[1]} == {True, False}
+        assert ep_a[2] == ep_b[2]
+        assert ep_a[3] == ep_b[3]  # identical first-5 opening hand for P0 in duplicate-bridge pair
+        assert ep_a[4] == records[0][4] and ep_b[4] == records[0][4]
+        assert ep_a[5] == records[0][5] and ep_b[5] == records[0][5]
+        epoch_b_seeds.append(ep_a[2])
+
+    # Different epochs draw different battle_seeds and distinct opening hands
+    assert len(set(epoch_b_seeds)) == 3
+    assert len({tuple(records[2 * k][3]) for k in range(3)}) >= 2
+
+    # Resume fast-forward advances both pair order and _battle_shuffle_rng in lockstep
+    env_a = LOCMBattleSingleEnv(
+        battle_agent=agents.PassBattleAgent(),
+        deck_building_agents=(agents.ByteRL(), agents.ByteRL()),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+        seed=[26694059, 26694060, 26694061],
+        play_first=False,
+        alternate_roles=True,
+        paired_seed_schedule=True,
+        shuffle_seed_pairs=True,
+        schedule_seed=888,
+        battle_shuffle_seed=1111,
+    )
+    env_b = LOCMBattleSingleEnv(
+        battle_agent=agents.PassBattleAgent(),
+        deck_building_agents=(agents.ByteRL(), agents.ByteRL()),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+        seed=[26694059, 26694060, 26694061],
+        play_first=False,
+        alternate_roles=True,
+        paired_seed_schedule=True,
+        shuffle_seed_pairs=True,
+        schedule_seed=888,
+        battle_shuffle_seed=1111,
+    )
+    for _ in range(11):
+        env_a.reset()
+    env_b.fast_forward_schedule(11)
+    seq_a, seq_b = [], []
+    for _ in range(8):
+        env_a.reset()
+        env_b.reset()
+        seq_a.append((env_a._seed, env_a.play_first, env_a._battle_seed))
+        seq_b.append((env_b._seed, env_b.play_first, env_b._battle_seed))
+    assert seq_a == seq_b
+
+
+def test_evaluator_paired_seed_list_runs_full_eval_episodes_deterministically():
+    """Evaluator with seed_list=[D=1] evaluates full `episodes` across paired shuffles deterministically."""
+    env_params = dict(
+        battle_agent=agents.GreedyBattleAgent(),
+        deck_building_agents=(agents.ByteRL(), agents.ByteRL()),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+    )
+    ev = Evaluator(
+        "battle",
+        env_params,
+        episodes=10,
+        seed=None,
+        num_envs=1,
+        seed_list=[26694059],
+        panel_name="eval_train_decks_vs_GreedyBattleAgent",
+        battle_shuffle_seed=12345,
+    )
+    try:
+        raw_env = ev.env.envs[0]
+        played = []
+        orig_step = raw_env.step
+
+        def tracked_step(action):
+            out = orig_step(action)
+            if out[2]:
+                played.append((raw_env._seed, raw_env.play_first, raw_env._battle_seed))
+            return out
+
+        raw_env.step = tracked_step
+        agent = _DeterministicMaskAgent()
+        res1 = ev.run(agent, play_first=False, alternate_roles=True)
+        assert len(played) == 10
+        assert sum(1 for _, pf, _ in played if pf) == 5
+        assert sum(1 for _, pf, _ in played if not pf) == 5
+        b_seeds = [b for _, _, b in played]
+        assert len(set(b_seeds)) == 5
+        for k in range(0, 10, 2):
+            assert played[k][2] == played[k + 1][2]
+            assert played[k][1] != played[k + 1][1]
+
+        played.clear()
+        res2 = ev.run(agent, play_first=False, alternate_roles=True)
+        assert len(played) == 10
+        assert [b for _, _, b in played] == b_seeds
+        assert res1 == res2
+    finally:
+        ev.close()
+
+
+def test_fixed_adversary_d1_eval_uses_full_eval_episodes_and_disjoint_shuffles():
+    """FixedAdversary with num_decks=1 runs full eval_episodes on disjoint battle_shuffle_seed."""
+    rel = "gym_locm/experiments/papers/dissertation/runs/_test_d1_eval_shuffle"
+    full = os.path.join(REPO_ROOT, rel)
+    shutil.rmtree(full, ignore_errors=True)
+
+    deck_agent = agents.ByteRL()
+    opp_agent = agents.GreedyBattleAgent()
+    env_params = dict(
+        battle_agent=opp_agent,
+        deck_building_agents=(deck_agent, deck_agent),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+    )
+    model_builder = partial(build_network, feature_extractor="simple", actor_critic="simple")
+    model_params = dict(
+        neurons=32,
+        layers=1,
+        activation="relu",
+        n_steps=64,
+        nminibatches=64,
+        noptepochs=1,
+        cliprange=0.2,
+        vf_coef=1.0,
+        ent_coef=0.005,
+        learning_rate=1e-3,
+        compile_model=False,
+    )
+
+    trainer = None
+    try:
+        trainer = FixedAdversary(
+            task="battle",
+            model_builder=model_builder,
+            model_params=model_params,
+            env_params=env_params,
+            eval_env_params=[],
+            train_episodes=10,
+            eval_episodes=6,
+            num_evals=1,
+            role="alternate",
+            path=rel,
+            seed=26694059,
+            num_envs=1,
+            wandb_run=None,
+            num_decks=1,
+        )
+        train_env = trainer.env.envs[0]
+        train_eval = trainer.evaluators[-1]
+        eval_env = train_eval.env.envs[0]
+
+        assert train_eval.episodes == 6
+        assert train_env._battle_shuffle_seed != eval_env._battle_shuffle_seed
+
+        train_b_seeds = set()
+        for _ in range(6):
+            train_env.reset()
+            train_b_seeds.add(train_env._battle_seed)
+
+        eval_played = []
+        orig_step = eval_env.step
+
+        def tracked_step(action):
+            out = orig_step(action)
+            if out[2]:
+                eval_played.append((eval_env.play_first, eval_env._battle_seed))
+            return out
+
+        eval_env.step = tracked_step
+        train_eval.run(_DeterministicMaskAgent(), play_first=False, alternate_roles=True)
+        assert len(eval_played) == 6
+        assert sum(1 for pf, _ in eval_played if pf) == 3
+        assert sum(1 for pf, _ in eval_played if not pf) == 3
+        eval_b_seeds = {b for _, b in eval_played}
+        assert len(eval_b_seeds) == 3
+        assert eval_b_seeds.isdisjoint(train_b_seeds)
+    finally:
+        if trainer is not None:
+            trainer.env.close()
+            for ev in trainer.evaluators:
+                ev.close()
+        shutil.rmtree(full, ignore_errors=True)
+
+
+def test_evaluate_fixed_decks_pre_battle_snapshot_matches_live_env():
+    """Pre-battle pool snapshot + battle_seed matches live LOCMBattleEnv bit-for-bit."""
+    evaluate_fixed_decks = pytest.importorskip("evaluate_fixed_decks")
+    _draft_pre_battle_batch = evaluate_fixed_decks._draft_pre_battle_batch
+    prepare_battle_from_pre_battle_snapshot = evaluate_fixed_decks.prepare_battle_from_pre_battle_snapshot
+
+    snap = _draft_pre_battle_batch([26694059])[26694059]
+    snap_state = prepare_battle_from_pre_battle_snapshot(snap, battle_seed=54321)
+
+    b_deck = agents.ByteRL()
+    live_env = LOCMBattleEnv(
+        seed=26694059,
+        deck_building_agents=(b_deck, b_deck),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+    )
+    live_env.seed(26694058)
+    live_env.reset(options={"battle_seed": 54321})
+    assert live_env._seed == 26694059
+    live_state = live_env.state
+
+    assert [c.id for c in snap_state.deck_building_phase._constructed_cards] == [
+        c.id for c in live_state.deck_building_phase._constructed_cards
+    ]
+    assert snap_state.deck_building_phase._choices == live_state.deck_building_phase._choices
+    for pid in (0, 1):
+        assert [(c.id, c.instance_id) for c in snap_state.players[pid].hand] == [
+            (c.id, c.instance_id) for c in live_state.players[pid].hand
+        ]
+        assert [(c.id, c.instance_id) for c in snap_state.players[pid].deck] == [
+            (c.id, c.instance_id) for c in live_state.players[pid].deck
+        ]
+        assert [c.id for c in snap_state.card_recorders[pid].my_deck] == [
+            c.id for c in live_state.card_recorders[pid].my_deck
+        ]
