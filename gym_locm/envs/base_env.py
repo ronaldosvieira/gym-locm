@@ -105,6 +105,8 @@ class LOCMEnv(gym.Env, ABC):
         if seed:
             self.seed(seed)
 
+        battle_seed = options.get("battle_seed") if options else None
+
         if self._seed is None:
             # recover random state from current state obj
             rng = self.state.rng
@@ -114,6 +116,7 @@ class LOCMEnv(gym.Env, ABC):
                 items=self.items,
                 version=self.version,
                 deck_building_kwargs=dict(k=self.k, n=self.n),
+                battle_seed=battle_seed,
             )
 
             # apply random state
@@ -132,6 +135,7 @@ class LOCMEnv(gym.Env, ABC):
                 items=self.items,
                 version=self.version,
                 deck_building_kwargs=dict(k=self.k, n=self.n),
+                battle_seed=battle_seed,
             )
 
         self.episodes += 1

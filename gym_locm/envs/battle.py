@@ -478,6 +478,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         paired_seed_schedule: bool = False,
         shuffle_seed_pairs: bool = True,
         schedule_seed: int | None = None,
+        battle_shuffle_seed: int | None = None,
         **kwargs,
     ):
         # init the env
@@ -494,14 +495,22 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         self.rewards_single_player = []
         self.component_rewards_single_player = []
 
-        # optional paired (seed, play_first) scheduling for finite seed lists
+        # optional paired (seed, play_first, battle_seed) scheduling for fixed card-pool lists
         self.paired_seed_schedule = paired_seed_schedule
         self.shuffle_seed_pairs = shuffle_seed_pairs
         self._schedule_seed = schedule_seed
         self._schedule_rng = np.random.default_rng(schedule_seed)
-        self._seed_pairs: list[tuple[int, bool]] = []
+        if battle_shuffle_seed is not None:
+            self._battle_shuffle_seed = battle_shuffle_seed
+        elif schedule_seed is not None:
+            self._battle_shuffle_seed = schedule_seed + 100_000_000
+        else:
+            self._battle_shuffle_seed = None
+        self._battle_shuffle_rng = np.random.default_rng(self._battle_shuffle_seed)
+        self._seed_pairs: list[tuple[int, bool, int]] = []
         self._seed_pair_index = 0
         self._seed_pairs_alternate_roles = alternate_roles
+        self._battle_seed: int | None = None
 
         # reset the battle agent
         # if it was not already reset as a deck-building agent
@@ -518,6 +527,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         self._seed_pair_index = 0
         if self.paired_seed_schedule and not self.shuffle_seed_pairs:
             self._schedule_rng = np.random.default_rng(self._schedule_seed)
+            self._battle_shuffle_rng = np.random.default_rng(self._battle_shuffle_seed)
 
     def _reset_seed_pairs(self):
         if self._seed_list is None:
@@ -525,10 +535,14 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
             self._seed_pair_index = 0
             return
 
-        if self.alternate_roles:
-            pairs = [(s, pf) for s in self._seed_list for pf in (True, False)]
-        else:
-            pairs = [(s, self.play_first) for s in self._seed_list]
+        pairs = []
+        for s in self._seed_list:
+            b_seed = int(self._battle_shuffle_rng.integers(0, 2**31 - 1))
+            if self.alternate_roles:
+                pairs.append((s, True, b_seed))
+                pairs.append((s, False, b_seed))
+            else:
+                pairs.append((s, self.play_first, b_seed))
 
         if self.shuffle_seed_pairs:
             perm = self._schedule_rng.permutation(len(pairs))
@@ -538,7 +552,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         self._seed_pair_index = 0
         self._seed_pairs_alternate_roles = self.alternate_roles
 
-    def _next_seed_pair(self) -> tuple[int, bool]:
+    def _next_seed_pair(self) -> tuple[int, bool, int]:
         if (
             not self._seed_pairs
             or self._seed_pair_index >= len(self._seed_pairs)
@@ -575,19 +589,23 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
                     self.seed(explicit_seed)
                 explicit_seed = None
 
-                match_seed, pf = self._next_seed_pair()
+                match_seed, pf, battle_seed = self._next_seed_pair()
                 self.play_first = pf
+                self._battle_seed = battle_seed
 
                 saved_list = self._seed_list
                 self._seed_list = [match_seed]
+                reset_options = dict(options) if options else {}
+                reset_options["battle_seed"] = battle_seed
                 try:
-                    info = super()._reset_core(seed=None, options=options)
+                    info = super()._reset_core(seed=None, options=reset_options)
                 finally:
                     self._seed_list = saved_list
             else:
                 if self.alternate_roles:
                     self.play_first = not self.play_first
 
+                self._battle_seed = None
                 info = super()._reset_core(seed=explicit_seed, options=options)
                 explicit_seed = None
 
