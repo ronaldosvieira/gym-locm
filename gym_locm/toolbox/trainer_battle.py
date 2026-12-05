@@ -158,7 +158,7 @@ class FixedAdversary(TrainingSession):
 
         for i in range(num_envs):
             if deck_seeds is not None:
-                # fixed finite match pool with balanced paired (seed, play_first) epochs
+                # fixed finite match pool with balanced paired (seed, play_first, battle_seed) epochs
                 env.append(
                     partial(
                         env_class,
@@ -168,6 +168,7 @@ class FixedAdversary(TrainingSession):
                         paired_seed_schedule=True,
                         shuffle_seed_pairs=True,
                         schedule_seed=seed + 10_000_000 + i,
+                        battle_shuffle_seed=seed + 200_000_000 + i,
                         **env_params,
                     )
                 )
@@ -210,10 +211,12 @@ class FixedAdversary(TrainingSession):
         ]
 
         if deck_seeds is not None:
-            # Add an in-distribution evaluator on the fixed training matches against the training opponent
+            # Add an in-distribution evaluator on the fixed training card pools against the training opponent
             max_train_eval_decks = max(1, eval_episodes // 2 if role == "alternate" else eval_episodes)
             train_eval_seeds = deck_seeds[: min(len(deck_seeds), max_train_eval_decks)]
-            train_eval_episodes = len(train_eval_seeds) * (2 if role == "alternate" else 1)
+            train_eval_episodes = (
+                2 * max(1, eval_episodes // 2) if role == "alternate" else eval_episodes
+            )
             train_adv_name = repr(env_params["battle_agent"])
             # Deep-copy stateful battle_agent (e.g. ByteRL LSTM/card_set) so eval never mutates training episode state
             train_eval_env_params = dict(env_params)
@@ -228,6 +231,7 @@ class FixedAdversary(TrainingSession):
                     num_envs,
                     seed_list=train_eval_seeds,
                     panel_name=f"eval_train_decks_vs_{train_adv_name}",
+                    battle_shuffle_seed=seed + 300_000_000,
                 )
             )
             self.eval_adversaries.append(f"{train_adv_name} (train decks)")
@@ -1063,6 +1067,7 @@ class Evaluator:
         num_envs,
         seed_list=None,
         panel_name=None,
+        battle_shuffle_seed=None,
     ):
         # log start time
         start_time = time.perf_counter()
@@ -1082,15 +1087,17 @@ class Evaluator:
             self._seed_chunks = [
                 self.seed_list[i::eval_num_envs] for i in range(eval_num_envs)
             ]
+            base_shuffle_seed = 0 if battle_shuffle_seed is None else battle_shuffle_seed
             self.env = [
                 partial(
                     env_class,
                     seed=chunk,
                     paired_seed_schedule=True,
                     shuffle_seed_pairs=False,
+                    battle_shuffle_seed=base_shuffle_seed + i,
                     **env_params,
                 )
-                for chunk in self._seed_chunks
+                for i, chunk in enumerate(self._seed_chunks)
             ]
             vec_cls = SubprocVecEnv3 if eval_num_envs > 1 else DummyVecEnv3
         else:
@@ -1127,10 +1134,18 @@ class Evaluator:
         if self._seed_chunks is not None:
             for i, chunk in enumerate(self._seed_chunks):
                 self.env.env_method("seed", chunk, indices=[i])
-            target_per_env = [
-                len(chunk) * (2 if alternate_roles else 1)
-                for chunk in self._seed_chunks
-            ]
+            n_envs = len(self._seed_chunks)
+            if alternate_roles:
+                total_pairs = max(1, self.episodes // 2)
+                base_pairs, rem = divmod(total_pairs, n_envs)
+                target_per_env = [
+                    2 * (base_pairs + (1 if i < rem else 0)) for i in range(n_envs)
+                ]
+            else:
+                base_eps, rem = divmod(self.episodes, n_envs)
+                target_per_env = [
+                    base_eps + (1 if i < rem else 0) for i in range(n_envs)
+                ]
         else:
             target_per_env = None
             if self.seed is not None:
