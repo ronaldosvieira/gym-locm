@@ -82,6 +82,7 @@ class Phase(ABC):
 
         cloned_phase.items = self.items
         cloned_phase.turn = self.turn
+        cloned_phase.prepared = self.prepared
         cloned_phase.ended = self.ended
 
         cloned_phase._current_player = self._current_player
