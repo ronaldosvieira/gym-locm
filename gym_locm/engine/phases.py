@@ -968,6 +968,7 @@ class BattlePhase(Phase):
 
     def clone(self, cloned_state):
         cloned_phase = super().clone(cloned_state)
+        cloned_phase.rng = cloned_state.battle_rng
 
         cloned_phase.winner = self.winner
         cloned_phase.instance_counter = self.instance_counter

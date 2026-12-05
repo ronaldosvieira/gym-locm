@@ -30,6 +30,7 @@ class State:
         items=True,
         deck_building_kwargs=None,
         battle_kwargs=None,
+        battle_seed=None,
     ):
         if deck_building_kwargs is None:
             deck_building_kwargs = dict()
@@ -38,6 +39,11 @@ class State:
             battle_kwargs = dict()
 
         self.rng = np.random.default_rng(seed=seed)
+        self.battle_rng = (
+            self.rng
+            if battle_seed is None
+            else np.random.default_rng(seed=battle_seed)
+        )
         self.items = items
         self.version = version
         self.was_last_action_invalid = False
@@ -48,7 +54,9 @@ class State:
             self.deck_building_phase = ConstructedPhase(
                 self, self.rng, items=items, **deck_building_kwargs
             )
-            self.battle_phase = Version15BattlePhase(self, self.rng, items=items)
+            self.battle_phase = Version15BattlePhase(
+                self, self.battle_rng, items=items
+            )
 
             self.phase = Phase.CONSTRUCTED
 
@@ -56,7 +64,9 @@ class State:
             self.deck_building_phase = DraftPhase(
                 self, self.rng, items=items, **deck_building_kwargs
             )
-            self.battle_phase = Version12BattlePhase(self, self.rng, items=items)
+            self.battle_phase = Version12BattlePhase(
+                self, self.battle_rng, items=items
+            )
 
             self.phase = Phase.DRAFT
 
@@ -97,7 +107,12 @@ class State:
         return self._phase.turn
 
     def seed(self, seed=None):
+        shared_rng = self.battle_rng is self.rng
         self.rng = np.random.default_rng(seed=seed)
+        self.deck_building_phase.rng = self.rng
+        if shared_rng:
+            self.battle_rng = self.rng
+            self.battle_phase.rng = self.battle_rng
 
         return [seed]
 
@@ -124,6 +139,14 @@ class State:
         cloned_state.rng = np.random.default_rng()
 
         cloned_state.rng.bit_generator.state = self.rng.bit_generator.state.copy()
+
+        if self.battle_rng is self.rng:
+            cloned_state.battle_rng = cloned_state.rng
+        else:
+            cloned_state.battle_rng = np.random.default_rng()
+            cloned_state.battle_rng.bit_generator.state = (
+                self.battle_rng.bit_generator.state.copy()
+            )
 
         cloned_state.items = self.items
         cloned_state.version = self.version
