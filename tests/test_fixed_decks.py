@@ -757,3 +757,418 @@ def test_evaluate_fixed_decks_pre_battle_snapshot_matches_live_env():
         assert [c.id for c in snap_state.card_recorders[pid].my_deck] == [
             c.id for c in live_state.card_recorders[pid].my_deck
         ]
+
+
+def test_fixed_battle_shuffle_matches_legacy_deterministic_state():
+    """fixed_battle_shuffle=True keeps battle_seed=None, repeats exact deals, and resumes cleanly."""
+    match_seeds = [26694059, 26694060]
+    ref_states = {s: _draft_with_byterl(s, battle_seed=None) for s in match_seeds}
+
+    env = LOCMBattleSingleEnv(
+        battle_agent=agents.PassBattleAgent(),
+        deck_building_agents=(agents.ByteRL(), agents.ByteRL()),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+        seed=match_seeds,
+        play_first=False,
+        alternate_roles=True,
+        paired_seed_schedule=True,
+        shuffle_seed_pairs=True,
+        schedule_seed=777,
+        fixed_battle_shuffle=True,
+    )
+    assert env._battle_shuffle_seed is None
+    assert env._battle_shuffle_rng is None
+
+    seen_pairs = []
+    for _ in range(8):
+        env.reset()
+        assert env._battle_seed is None
+        seen_pairs.append((env._seed, env.play_first))
+        if env.play_first:
+            ref = ref_states[env._seed]
+            for pid in (0, 1):
+                assert [c.id for c in env.state.players[pid].hand] == [
+                    c.id for c in ref.players[pid].hand
+                ]
+                assert [c.id for c in env.state.players[pid].deck] == [
+                    c.id for c in ref.players[pid].deck
+                ]
+
+    counts = Counter(seen_pairs)
+    assert len(counts) == 4
+    for s in match_seeds:
+        assert counts[(s, True)] == 2
+        assert counts[(s, False)] == 2
+
+    # Resume fast-forward advances pair schedule in exact lockstep
+    env_a = LOCMBattleSingleEnv(
+        battle_agent=agents.PassBattleAgent(),
+        deck_building_agents=(agents.ByteRL(), agents.ByteRL()),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+        seed=[26694059, 26694060, 26694061],
+        play_first=False,
+        alternate_roles=True,
+        paired_seed_schedule=True,
+        shuffle_seed_pairs=True,
+        schedule_seed=888,
+        fixed_battle_shuffle=True,
+    )
+    env_b = LOCMBattleSingleEnv(
+        battle_agent=agents.PassBattleAgent(),
+        deck_building_agents=(agents.ByteRL(), agents.ByteRL()),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+        seed=[26694059, 26694060, 26694061],
+        play_first=False,
+        alternate_roles=True,
+        paired_seed_schedule=True,
+        shuffle_seed_pairs=True,
+        schedule_seed=888,
+        fixed_battle_shuffle=True,
+    )
+    for _ in range(7):
+        env_a.reset()
+    env_b.fast_forward_schedule(7)
+    seq_a, seq_b = [], []
+    for _ in range(6):
+        env_a.reset()
+        env_b.reset()
+        seq_a.append((env_a._seed, env_a.play_first, env_a._battle_seed))
+        seq_b.append((env_b._seed, env_b.play_first, env_b._battle_seed))
+    assert seq_a == seq_b
+    assert all(b is None for _, _, b in seq_a)
+
+
+def test_evaluator_fixed_battle_shuffle_repeats_exact_matches():
+    """Evaluator with fixed_battle_shuffle=True runs full episodes on identical legacy deals."""
+    ref = _draft_with_byterl(26694059, battle_seed=None)
+    ref_p0_hand = [c.id for c in ref.players[0].hand]
+
+    env_params = dict(
+        battle_agent=agents.GreedyBattleAgent(),
+        deck_building_agents=(agents.ByteRL(), agents.ByteRL()),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+    )
+    ev = Evaluator(
+        "battle",
+        env_params,
+        episodes=10,
+        seed=None,
+        num_envs=1,
+        seed_list=[26694059],
+        panel_name="eval_train_decks_vs_GreedyBattleAgent",
+        battle_shuffle_seed=None,
+        fixed_battle_shuffle=True,
+    )
+    try:
+        raw_env = ev.env.envs[0]
+        assert raw_env.fixed_battle_shuffle is True
+        assert raw_env._battle_shuffle_seed is None
+
+        p0_hands_seen = []
+        played = []
+        orig_reset = raw_env.reset
+        orig_step = raw_env.step
+
+        def tracked_reset(*a, **kw):
+            out = orig_reset(*a, **kw)
+            if raw_env.play_first:
+                p0_hands_seen.append([c.id for c in raw_env.state.players[0].hand])
+            return out
+
+        def tracked_step(action):
+            out = orig_step(action)
+            if out[2]:
+                played.append((raw_env._seed, raw_env.play_first, raw_env._battle_seed))
+            return out
+
+        raw_env.reset = tracked_reset
+        raw_env.step = tracked_step
+        agent = _DeterministicMaskAgent()
+
+        res1 = ev.run(agent, play_first=False, alternate_roles=True)
+        assert len(played) == 10
+        assert sum(1 for _, pf, _ in played if pf) == 5
+        assert sum(1 for _, pf, _ in played if not pf) == 5
+        assert all(b is None for _, _, b in played)
+        assert len(p0_hands_seen) >= 5
+        assert all(h == ref_p0_hand for h in p0_hands_seen[:5])
+
+        played.clear()
+        p0_hands_seen.clear()
+        res2 = ev.run(agent, play_first=False, alternate_roles=True)
+        assert len(played) == 10
+        assert res1 == res2
+    finally:
+        ev.close()
+
+
+def test_fixed_adversary_num_matches_and_hydra_validation(monkeypatch):
+    """FixedAdversary and Hydra train.py validate num_matches and wire fixed_battle_shuffle."""
+    rel = "gym_locm/experiments/papers/dissertation/runs/_test_num_matches_unit"
+    full = os.path.join(REPO_ROOT, rel)
+    shutil.rmtree(full, ignore_errors=True)
+
+    env_params = dict(
+        battle_agent=agents.ByteRL(),
+        deck_building_agents=(agents.ByteRL(), agents.ByteRL()),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+    )
+    model_builder = partial(build_network, feature_extractor="simple", actor_critic="simple")
+    model_params = dict(
+        neurons=32,
+        layers=1,
+        activation="relu",
+        n_steps=64,
+        nminibatches=64,
+        noptepochs=1,
+        cliprange=0.2,
+        vf_coef=1.0,
+        ent_coef=0.005,
+        learning_rate=1e-3,
+        compile_model=False,
+    )
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        FixedAdversary(
+            task="battle",
+            model_builder=model_builder,
+            model_params=model_params,
+            env_params=env_params,
+            eval_env_params=[],
+            train_episodes=10,
+            eval_episodes=6,
+            num_evals=1,
+            role="alternate",
+            path=rel,
+            seed=26694059,
+            num_envs=1,
+            num_decks=1,
+            num_matches=1,
+        )
+
+    with pytest.raises(ValueError, match=">= 1"):
+        FixedAdversary(
+            task="battle",
+            model_builder=model_builder,
+            model_params=model_params,
+            env_params=env_params,
+            eval_env_params=[],
+            train_episodes=10,
+            eval_episodes=6,
+            num_evals=1,
+            role="alternate",
+            path=rel,
+            seed=26694059,
+            num_envs=1,
+            num_matches=0,
+        )
+
+    with pytest.raises(ValueError, match="integer seed"):
+        FixedAdversary(
+            task="battle",
+            model_builder=model_builder,
+            model_params=model_params,
+            env_params=env_params,
+            eval_env_params=[],
+            train_episodes=10,
+            eval_episodes=6,
+            num_evals=1,
+            role="alternate",
+            path=rel,
+            seed=None,
+            num_envs=1,
+            num_matches=1,
+        )
+
+    trainer = None
+    try:
+        trainer = FixedAdversary(
+            task="battle",
+            model_builder=model_builder,
+            model_params=model_params,
+            env_params=env_params,
+            eval_env_params=[],
+            train_episodes=10,
+            eval_episodes=6,
+            num_evals=1,
+            role="alternate",
+            path=rel,
+            seed=26694059,
+            num_envs=1,
+            wandb_run=None,
+            num_matches=1,
+        )
+        train_env = trainer.env.envs[0]
+        train_eval = trainer.evaluators[-1]
+        eval_env = train_eval.env.envs[0]
+
+        assert trainer.num_matches == 1
+        assert trainer.num_decks is None
+        assert train_env.fixed_battle_shuffle is True
+        assert train_env._battle_shuffle_seed is None
+        assert eval_env.fixed_battle_shuffle is True
+        assert eval_env._battle_shuffle_seed is None
+        assert train_eval.episodes == 6
+        assert train_eval.panel_name == "eval_train_decks_vs_ByteRL"
+        assert train_env.battle_agent is not eval_env.battle_agent
+    finally:
+        if trainer is not None:
+            trainer.env.close()
+            for ev in trainer.evaluators:
+                ev.close()
+        shutil.rmtree(full, ignore_errors=True)
+
+    # Hydra validation errors and smoke test
+    with initialize_config_dir(config_dir=CONF_DIR, version_base="1.2"):
+        cfg_both = compose(
+            config_name="config",
+            overrides=["adversary=fixed", "num_decks=1", "num_matches=1", "no_tracking=true"],
+        )
+        with pytest.raises(ValueError, match="cannot both be set"):
+            train_module.main.__wrapped__(cfg_both)
+
+        cfg_zero = compose(
+            config_name="config",
+            overrides=["adversary=fixed", "num_matches=0", "no_tracking=true"],
+        )
+        with pytest.raises(ValueError, match="num_matches must be >= 1"):
+            train_module.main.__wrapped__(cfg_zero)
+
+        cfg_sp = compose(
+            config_name="config",
+            overrides=["adversary=self_play", "num_matches=1", "no_tracking=true"],
+        )
+        with pytest.raises(ValueError, match="fixed adversary"):
+            train_module.main.__wrapped__(cfg_sp)
+
+    smoke_rel = "gym_locm/experiments/papers/dissertation/runs/ZA-EN-M4_26694059"
+    smoke_full = os.path.join(REPO_ROOT, smoke_rel)
+    shutil.rmtree(smoke_full, ignore_errors=True)
+
+    logged_panels = []
+    train_seen = []
+
+    monkeypatch.setattr(trainer_battle, "WandbCallback", _NoOpCallback)
+    orig_init = FixedAdversary.__init__
+
+    def spying_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self.wandb_run = _FakeWandbRun(group="ZA-EN-M4")
+        raw_env = self.env.envs[0]
+        orig_reset = raw_env.reset
+
+        def tracked_reset(*a, **kw):
+            out = orig_reset(*a, **kw)
+            train_seen.append((raw_env._seed, raw_env.play_first, raw_env._battle_seed))
+            return out
+
+        raw_env.reset = tracked_reset
+        logged_panels.append(self.wandb_run)
+
+    monkeypatch.setattr(FixedAdversary, "__init__", spying_init)
+
+    try:
+        GlobalHydra.instance().clear()
+        with initialize_config_dir(config_dir=CONF_DIR, version_base="1.2"):
+            cfg = compose(
+                config_name="config",
+                overrides=[
+                    "model=zone_attn",
+                    "model.actor_critic=enumerated",
+                    "adversary=fixed",
+                    "adversary.battle_agent=osl",
+                    "seed=26694059",
+                    "num_matches=4",
+                    "train_episodes=12",
+                    "num_evals=2",
+                    "eval_episodes=4",
+                    "n_steps=128",
+                    "learning_rate=0.0005",
+                    "no_tracking=true",
+                    "wandb_group=ZA-EN-M${num_matches}",
+                    "path=gym_locm/experiments/papers/dissertation/runs/${wandb_group}_${seed}",
+                ],
+            )
+            assert cfg.wandb_group == "ZA-EN-M4"
+            assert cfg.path == smoke_rel
+            train_module.main.__wrapped__(cfg)
+
+        expected_pool = {26694059 + k for k in range(4)}
+        assert len(train_seen) >= 12
+        assert all(s in expected_pool and b is None for s, _, b in train_seen)
+
+        all_keys = {k for entry in logged_panels[0].logged for k in entry.keys()}
+        assert "eval_vs_GreedyBattleAgent/win_rate" in all_keys
+        assert "eval_vs_ByteRL/win_rate" in all_keys
+        assert "eval_train_decks_vs_GreedyBattleAgent/win_rate" in all_keys
+
+        saved = sorted(int(f[:-4]) for f in os.listdir(smoke_full) if f.endswith(".zip"))
+        assert saved == [0, 6, 12]
+    finally:
+        shutil.rmtree(smoke_full, ignore_errors=True)
+
+
+def test_evaluate_fixed_decks_fixed_match_snapshot_matches_live_env():
+    """Pre-battle pool snapshot with battle_seed=None matches live fixed_battle_shuffle=True env."""
+    evaluate_fixed_decks = pytest.importorskip("evaluate_fixed_decks")
+    _draft_pre_battle_batch = evaluate_fixed_decks._draft_pre_battle_batch
+    prepare_battle_from_pre_battle_snapshot = evaluate_fixed_decks.prepare_battle_from_pre_battle_snapshot
+
+    snap = _draft_pre_battle_batch([26694059])[26694059]
+    snap_state = prepare_battle_from_pre_battle_snapshot(snap, battle_seed=None)
+
+    b_deck = agents.ByteRL()
+    live_env = LOCMBattleSingleEnv(
+        battle_agent=agents.PassBattleAgent(),
+        deck_building_agents=(b_deck, b_deck),
+        reward_functions=["win-loss"],
+        reward_weights=[1.0],
+        use_average_deck=True,
+        version="1.5",
+        dict_observations=True,
+        seed=[26694059],
+        play_first=True,
+        alternate_roles=False,
+        paired_seed_schedule=True,
+        shuffle_seed_pairs=False,
+        fixed_battle_shuffle=True,
+    )
+    live_env.reset()
+    assert live_env._seed == 26694059
+    assert live_env._battle_seed is None
+    live_state = live_env.state
+
+    assert [c.id for c in snap_state.deck_building_phase._constructed_cards] == [
+        c.id for c in live_state.deck_building_phase._constructed_cards
+    ]
+    assert snap_state.deck_building_phase._choices == live_state.deck_building_phase._choices
+    for pid in (0, 1):
+        assert [(c.id, c.instance_id) for c in snap_state.players[pid].hand] == [
+            (c.id, c.instance_id) for c in live_state.players[pid].hand
+        ]
+        assert [(c.id, c.instance_id) for c in snap_state.players[pid].deck] == [
+            (c.id, c.instance_id) for c in live_state.players[pid].deck
+        ]
+        assert [c.id for c in snap_state.card_recorders[pid].my_deck] == [
+            c.id for c in live_state.card_recorders[pid].my_deck
+        ]
