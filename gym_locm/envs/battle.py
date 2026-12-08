@@ -479,6 +479,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         shuffle_seed_pairs: bool = True,
         schedule_seed: int | None = None,
         battle_shuffle_seed: int | None = None,
+        fixed_battle_shuffle: bool = False,
         **kwargs,
     ):
         # init the env
@@ -495,19 +496,24 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         self.rewards_single_player = []
         self.component_rewards_single_player = []
 
-        # optional paired (seed, play_first, battle_seed) scheduling for fixed card-pool lists
+        # optional paired (seed, play_first, battle_seed) scheduling for fixed card-pool or match lists
         self.paired_seed_schedule = paired_seed_schedule
         self.shuffle_seed_pairs = shuffle_seed_pairs
         self._schedule_seed = schedule_seed
         self._schedule_rng = np.random.default_rng(schedule_seed)
-        if battle_shuffle_seed is not None:
-            self._battle_shuffle_seed = battle_shuffle_seed
-        elif schedule_seed is not None:
-            self._battle_shuffle_seed = schedule_seed + 100_000_000
-        else:
+        self.fixed_battle_shuffle = fixed_battle_shuffle
+        if fixed_battle_shuffle:
             self._battle_shuffle_seed = None
-        self._battle_shuffle_rng = np.random.default_rng(self._battle_shuffle_seed)
-        self._seed_pairs: list[tuple[int, bool, int]] = []
+            self._battle_shuffle_rng = None
+        else:
+            if battle_shuffle_seed is not None:
+                self._battle_shuffle_seed = battle_shuffle_seed
+            elif schedule_seed is not None:
+                self._battle_shuffle_seed = schedule_seed + 100_000_000
+            else:
+                self._battle_shuffle_seed = None
+            self._battle_shuffle_rng = np.random.default_rng(self._battle_shuffle_seed)
+        self._seed_pairs: list[tuple[int, bool, int | None]] = []
         self._seed_pair_index = 0
         self._seed_pairs_alternate_roles = alternate_roles
         self._battle_seed: int | None = None
@@ -527,7 +533,8 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         self._seed_pair_index = 0
         if self.paired_seed_schedule and not self.shuffle_seed_pairs:
             self._schedule_rng = np.random.default_rng(self._schedule_seed)
-            self._battle_shuffle_rng = np.random.default_rng(self._battle_shuffle_seed)
+            if not self.fixed_battle_shuffle:
+                self._battle_shuffle_rng = np.random.default_rng(self._battle_shuffle_seed)
 
     def _reset_seed_pairs(self):
         if self._seed_list is None:
@@ -537,7 +544,11 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
 
         pairs = []
         for s in self._seed_list:
-            b_seed = int(self._battle_shuffle_rng.integers(0, 2**31 - 1))
+            b_seed = (
+                None
+                if self.fixed_battle_shuffle
+                else int(self._battle_shuffle_rng.integers(0, 2**31 - 1))
+            )
             if self.alternate_roles:
                 pairs.append((s, True, b_seed))
                 pairs.append((s, False, b_seed))
@@ -552,7 +563,7 @@ class LOCMBattleSingleEnv(LOCMBattleEnv):
         self._seed_pair_index = 0
         self._seed_pairs_alternate_roles = self.alternate_roles
 
-    def _next_seed_pair(self) -> tuple[int, bool, int]:
+    def _next_seed_pair(self) -> tuple[int, bool, int | None]:
         if (
             not self._seed_pairs
             or self._seed_pair_index >= len(self._seed_pairs)
