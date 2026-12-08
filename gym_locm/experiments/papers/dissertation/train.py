@@ -115,6 +115,25 @@ def main(cfg: DictConfig):
     resume = resolve_resume(cfg)
     resume_episodes = resume[1] if resume else 0
 
+    num_decks = cfg.get("num_decks", None)
+    if num_decks is not None:
+        num_decks = int(num_decks)
+        if num_decks < 1:
+            raise ValueError(f"num_decks must be >= 1, got {num_decks}")
+        if cfg.adversary.type != "fixed":
+            raise ValueError("num_decks is only supported for the fixed adversary")
+
+    num_matches = cfg.get("num_matches", None)
+    if num_matches is not None:
+        num_matches = int(num_matches)
+        if num_matches < 1:
+            raise ValueError(f"num_matches must be >= 1, got {num_matches}")
+        if cfg.adversary.type != "fixed":
+            raise ValueError("num_matches is only supported for the fixed adversary")
+
+    if num_decks is not None and num_matches is not None:
+        raise ValueError("num_decks and num_matches cannot both be set")
+
     # Get env settings
     self_play_env_params, fixed_adversary_env_params, eval_env_params = get_env_parameters(cfg)
 
@@ -188,14 +207,6 @@ def main(cfg: DictConfig):
         cr_final=float(cfg.get("clip_range_final", 0.0)),
     )
 
-    num_decks = cfg.get("num_decks", None)
-    if num_decks is not None:
-        num_decks = int(num_decks)
-        if num_decks < 1:
-            raise ValueError(f"num_decks must be >= 1, got {num_decks}")
-        if cfg.adversary.type != "fixed":
-            raise ValueError("num_decks is only supported for the fixed adversary")
-
     # Initialize and execute the chosen adversary scheme
     if cfg.adversary.type == "self-play":
         trainer = SelfPlay(
@@ -232,6 +243,7 @@ def main(cfg: DictConfig):
             wandb_run=run,
             resume_episodes=resume_episodes,
             num_decks=num_decks,
+            num_matches=num_matches,
             **decay_params,
         )
     elif cfg.adversary.type == "hybrid":

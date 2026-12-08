@@ -131,14 +131,21 @@ class FixedAdversary(TrainingSession):
         wandb_run=None,
         resume_episodes=0,
         num_decks=None,
+        num_matches=None,
     ):
         super(FixedAdversary, self).__init__(
             task, model_params, path, seed, wandb_run=wandb_run
         )
 
+        if num_decks is not None and num_matches is not None:
+            raise ValueError("num_decks and num_matches are mutually exclusive.")
+
         # episodes already done by the run being resumed (0 for fresh runs)
         self.resume_episodes = resume_episodes
         self.num_decks = num_decks
+        self.num_matches = num_matches
+        fixed_pool_size = num_matches if num_matches is not None else num_decks
+        fixed_battle_shuffle = num_matches is not None
 
         # log start time
         start_time = time.perf_counter()
@@ -149,16 +156,18 @@ class FixedAdversary(TrainingSession):
 
         env_class = LOCMBattleSingleEnv
         deck_seeds = None
-        if num_decks is not None:
+        if fixed_pool_size is not None:
             if seed is None:
-                raise ValueError("num_decks requires an integer seed.")
-            if num_decks < 1:
-                raise ValueError(f"num_decks must be >= 1, got {num_decks}.")
-            deck_seeds = [seed + k for k in range(num_decks)]
+                raise ValueError("num_decks/num_matches requires an integer seed.")
+            if fixed_pool_size < 1:
+                raise ValueError(
+                    f"num_decks/num_matches must be >= 1, got {fixed_pool_size}."
+                )
+            deck_seeds = [seed + k for k in range(fixed_pool_size)]
 
         for i in range(num_envs):
             if deck_seeds is not None:
-                # fixed finite match pool with balanced paired (seed, play_first, battle_seed) epochs
+                # fixed finite card-pool (random shuffles) or match-pool (fixed shuffles)
                 env.append(
                     partial(
                         env_class,
@@ -168,7 +177,10 @@ class FixedAdversary(TrainingSession):
                         paired_seed_schedule=True,
                         shuffle_seed_pairs=True,
                         schedule_seed=seed + 10_000_000 + i,
-                        battle_shuffle_seed=seed + 200_000_000 + i,
+                        battle_shuffle_seed=(
+                            None if fixed_battle_shuffle else seed + 200_000_000 + i
+                        ),
+                        fixed_battle_shuffle=fixed_battle_shuffle,
                         **env_params,
                     )
                 )
@@ -231,7 +243,10 @@ class FixedAdversary(TrainingSession):
                     num_envs,
                     seed_list=train_eval_seeds,
                     panel_name=f"eval_train_decks_vs_{train_adv_name}",
-                    battle_shuffle_seed=seed + 300_000_000,
+                    battle_shuffle_seed=(
+                        None if fixed_battle_shuffle else seed + 300_000_000
+                    ),
+                    fixed_battle_shuffle=fixed_battle_shuffle,
                 )
             )
             self.eval_adversaries.append(f"{train_adv_name} (train decks)")
@@ -1068,6 +1083,7 @@ class Evaluator:
         seed_list=None,
         panel_name=None,
         battle_shuffle_seed=None,
+        fixed_battle_shuffle=False,
     ):
         # log start time
         start_time = time.perf_counter()
@@ -1087,14 +1103,21 @@ class Evaluator:
             self._seed_chunks = [
                 self.seed_list[i::eval_num_envs] for i in range(eval_num_envs)
             ]
-            base_shuffle_seed = 0 if battle_shuffle_seed is None else battle_shuffle_seed
+            base_shuffle_seed = (
+                None
+                if fixed_battle_shuffle
+                else (0 if battle_shuffle_seed is None else battle_shuffle_seed)
+            )
             self.env = [
                 partial(
                     env_class,
                     seed=chunk,
                     paired_seed_schedule=True,
                     shuffle_seed_pairs=False,
-                    battle_shuffle_seed=base_shuffle_seed + i,
+                    battle_shuffle_seed=(
+                        None if fixed_battle_shuffle else base_shuffle_seed + i
+                    ),
+                    fixed_battle_shuffle=fixed_battle_shuffle,
                     **env_params,
                 )
                 for i, chunk in enumerate(self._seed_chunks)
