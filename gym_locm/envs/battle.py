@@ -29,6 +29,7 @@ class LOCMBattleEnv(LOCMEnv):
         version="1.5",
         use_average_deck=True,
         dict_observations=False,
+        perfect_info=False,
         render_mode=None,
     ):
         super().__init__(
@@ -52,9 +53,13 @@ class LOCMBattleEnv(LOCMEnv):
             agent.reset()
             agent.seed(self._seed)
 
+        if perfect_info and not dict_observations:
+            raise ValueError("perfect_info=True requires dict_observations=True")
+
         self.return_action_mask = return_action_mask
         self.use_average_deck = use_average_deck
         self.dict_observations = dict_observations
+        self.perfect_info = bool(perfect_info)
 
         player_features = 3 if self.version == "1.5" else 4
         cards_in_hand = 8
@@ -83,7 +88,7 @@ class LOCMBattleEnv(LOCMEnv):
         )
         
         if dict_observations:
-            self.observation_space = gym.spaces.Dict({
+            obs_dict = {
                 "player_stats": gym.spaces.Box(low=-1.0, high=1.0, shape=(5,), dtype=np.float32),
                 "player_deck": gym.spaces.Box(low=-1.0, high=1.0, shape=(30, card_features,), dtype=np.float32),
                 "player_hand": gym.spaces.Box(low=-1.0, high=1.0, shape=(cards_in_hand, card_features,), dtype=np.float32),
@@ -95,7 +100,15 @@ class LOCMBattleEnv(LOCMEnv):
                 "opponent_lane1": gym.spaces.Box(low=-1.0, high=1.0, shape=(3, enemy_board_card_features,), dtype=np.float32),
                 
                 "action_mask": gym.spaces.MultiBinary(145 if self.items else 41),
-            })
+            }
+            if self.perfect_info:
+                obs_dict["opponent_deck"] = gym.spaces.Box(
+                    low=-1.0, high=1.0, shape=(30, card_features,), dtype=np.float32
+                )
+                obs_dict["opponent_hand"] = gym.spaces.Box(
+                    low=-1.0, high=1.0, shape=(cards_in_hand, card_features,), dtype=np.float32
+                )
+            self.observation_space = gym.spaces.Dict(obs_dict)
         else:
             self.observation_space = gym.spaces.Box(
                 low=-1.0, high=1.0, shape=(self.state_shape,), dtype=np.float32
@@ -337,6 +350,9 @@ class LOCMBattleEnv(LOCMEnv):
             p0, p1, version=self.version
         )
         
+        # Reverse deck lists in perfect_info mode so slot 0 holds the next draw (deck.pop()).
+        p0_deck_iter = reversed(p0.deck) if self.perfect_info else p0.deck
+
         cache = getattr(self, "_static_card_cache", None)
         if cache:
             def _enc_static(c):
@@ -348,16 +364,25 @@ class LOCMBattleEnv(LOCMEnv):
                     cache[c.id] = res
                 return res
             player_hand = [_enc_static(c) for c in p0.hand]
-            player_deck = [_enc_static(c) for c in p0.deck]
+            player_deck = [_enc_static(c) for c in p0_deck_iter]
+            if self.perfect_info:
+                opponent_hand = [_enc_static(c) for c in p1.hand]
+                opponent_deck = [_enc_static(c) for c in reversed(p1.deck)]
         else:
-            player_hand = list(map(lambda c: self.encode_card(c, version=self.version), p0.hand))
-            player_deck = list(map(lambda c: self.encode_card(c, version=self.version), p0.deck))
-            if not self.items:
-                player_hand = list(map(lambda c: c[4:], player_hand))
-                player_deck = list(map(lambda c: c[4:], player_deck))
+            def _enc_card_no_cache(c):
+                res = self.encode_card(c, version=self.version)
+                return res if self.items else res[4:]
+            player_hand = [_enc_card_no_cache(c) for c in p0.hand]
+            player_deck = [_enc_card_no_cache(c) for c in p0_deck_iter]
+            if self.perfect_info:
+                opponent_hand = [_enc_card_no_cache(c) for c in p1.hand]
+                opponent_deck = [_enc_card_no_cache(c) for c in reversed(p1.deck)]
 
         player_hand = fill_cards(player_hand, up_to=8, features=card_features)
         player_deck = fill_cards(player_deck, up_to=30, features=card_features)
+        if self.perfect_info:
+            opponent_hand = fill_cards(opponent_hand, up_to=8, features=card_features)
+            opponent_deck = fill_cards(opponent_deck, up_to=30, features=card_features)
         
         encode_card = lambda c: self.encode_card(c, version=self.version)
 
@@ -387,6 +412,10 @@ class LOCMBattleEnv(LOCMEnv):
 
             "action_mask": np.array(list(map(int, self.state.action_mask))),
         }
+
+        if self.perfect_info:
+            encoded_state["opponent_deck"] = opponent_deck
+            encoded_state["opponent_hand"] = opponent_hand
         
         return encoded_state
 
@@ -736,6 +765,11 @@ class LOCMBattleSelfPlayEnv(LOCMBattleEnv):
         adversary_policy=None,
         **kwargs
     ):
+        if kwargs.get("perfect_info", False):
+            raise ValueError(
+                "perfect_info=True is not supported in LOCMBattleSelfPlayEnv "
+                "because encode_state() is also used for the opponent."
+            )
         # init the env
         super().__init__(**kwargs)
         
