@@ -49,12 +49,15 @@ def get_env_parameters(cfg: DictConfig):
         "dict_observations": True,
     }
     
+    perfect_info = bool(cfg.get("perfect_info", False))
+
     # 1. Self Play parameters
     self_play = common_params.copy()
     
     # 2. Fixed Adversary parameters
     fixed = common_params.copy()
     fixed["battle_agent"] = adversary_agent
+    fixed["perfect_info"] = perfect_info
     
     # 3. Evaluation environments parameters
     evals = [
@@ -62,12 +65,14 @@ def get_env_parameters(cfg: DictConfig):
         {
             **common_params,
             "battle_agent": greedy,
+            "perfect_info": perfect_info,
         },
         
         # vs. ByteRL
         {
             **common_params,
             "battle_agent": byterl,
+            "perfect_info": perfect_info,
         }
     ]
     
@@ -133,6 +138,9 @@ def main(cfg: DictConfig):
 
     if num_decks is not None and num_matches is not None:
         raise ValueError("num_decks and num_matches cannot both be set")
+
+    if bool(cfg.get("perfect_info", False)) and cfg.adversary.type != "fixed":
+        raise ValueError("perfect_info is only supported for the fixed adversary")
 
     # Get env settings
     self_play_env_params, fixed_adversary_env_params, eval_env_params = get_env_parameters(cfg)
