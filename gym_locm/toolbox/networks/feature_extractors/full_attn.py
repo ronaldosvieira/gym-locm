@@ -8,7 +8,11 @@ import torch as th
 import torch.nn as nn
 from gymnasium.spaces import Space
 
-from gym_locm.toolbox.networks.feature_extractors.base import LOCMFeaturesExtractor
+from gym_locm.toolbox.networks.feature_extractors.base import (
+    LOCMFeaturesExtractor,
+    is_perfect_info_space,
+    non_empty_card_mask,
+)
 from gym_locm.toolbox.networks.attention import SAB, PMA
 
 
@@ -26,6 +30,7 @@ class FullAttnFeaturesExtractor(LOCMFeaturesExtractor):
             features_dim=emb_dim
         )  # features_dim is used to calculate LSTM input size
         
+        self.perfect_info = is_perfect_info_space(observation_space)
         self._emb_dim = emb_dim
 
         self.player_embedding = nn.Sequential(
@@ -62,6 +67,12 @@ class FullAttnFeaturesExtractor(LOCMFeaturesExtractor):
         self.friendly_creature_enc = nn.Parameter(th.randn(1, 1, emb_dim) * 0.02)
         self.enemy_creature_enc = nn.Parameter(th.randn(1, 1, emb_dim) * 0.02)
 
+        if self.perfect_info:
+            deck_slots = observation_space["player_deck"].shape[0]
+            self.deck_pos_emb = nn.Parameter(th.randn(1, deck_slots, emb_dim) * 0.02)
+            self.op_card_in_deck_enc = nn.Parameter(th.randn(1, 1, emb_dim) * 0.02)
+            self.op_card_in_hand_enc = nn.Parameter(th.randn(1, 1, emb_dim) * 0.02)
+
         self.global_embedding = nn.Sequential(
             SAB(emb_dim, emb_dim, num_heads=4, ln=True),
             SAB(emb_dim, emb_dim, num_heads=4, ln=True),
@@ -97,14 +108,27 @@ class FullAttnFeaturesExtractor(LOCMFeaturesExtractor):
         op = op + self.opponent_enc.squeeze(1)  # [bs, emb_dim]
 
         # embedding of individual deck cards
-        p_deck_cards = observations["player_deck"]
-        p_deck_cards = self.card_embedding(p_deck_cards)
+        p_deck_raw = observations["player_deck"]
+        p_deck_cards = self.card_embedding(p_deck_raw)
+        if self.perfect_info:
+            p_deck_cards = p_deck_cards + self.deck_pos_emb * non_empty_card_mask(p_deck_raw)
 
         # embedding of the whole deck
         p_deck = self.deck_embedding(p_deck_cards)  # [bs, 4, emb_dim]
 
         # add type and location information to the whole deck embedding
         p_deck = p_deck + self.card_in_deck_enc.expand(p_deck.size(0), p_deck.size(1), -1)  # [bs, 4, emb_dim]
+
+        if self.perfect_info:
+            op_deck_raw = observations["opponent_deck"]
+            op_deck_cards = self.card_embedding(op_deck_raw) + self.deck_pos_emb * non_empty_card_mask(op_deck_raw)
+            op_deck = self.deck_embedding(op_deck_cards)
+            op_deck = op_deck + self.op_card_in_deck_enc.expand(op_deck.size(0), op_deck.size(1), -1)
+
+            op_hand_cards = self.card_embedding(observations["opponent_hand"])
+            op_hand_cards = op_hand_cards + self.op_card_in_hand_enc.expand(
+                op_hand_cards.size(0), op_hand_cards.size(1), -1
+            )
 
         # embedding of individual hand cards
         p_hand_cards = observations["player_hand"]
@@ -151,14 +175,17 @@ class FullAttnFeaturesExtractor(LOCMFeaturesExtractor):
         op_lane1 = self.lane_embedding(op_lane1_creatures).squeeze(1)  # [bs, emb_dim]
 
         # concat p, op, p_deck, p_hand_cards, p_lane0_creatures, p_lane1_creatures, op_lane0_creatures, op_lane1_creatures and pass through a global embedding module
-        global_input = th.cat((
-            p.unsqueeze(1), op.unsqueeze(1), 
-            p_deck, p_hand_cards, 
-            p_lane0.unsqueeze(1), p_lane1.unsqueeze(1), 
+        global_tokens = [
+            p.unsqueeze(1), op.unsqueeze(1),
+            p_deck, p_hand_cards,
+            p_lane0.unsqueeze(1), p_lane1.unsqueeze(1),
             op_lane0.unsqueeze(1), op_lane1.unsqueeze(1),
-            p_lane0_creatures, p_lane1_creatures, 
-            op_lane0_creatures, op_lane1_creatures
-        ), dim=1)  # [bs, 1+1+4+8+1+1+1+1+3+3+3+3, emb_dim]
+            p_lane0_creatures, p_lane1_creatures,
+            op_lane0_creatures, op_lane1_creatures,
+        ]
+        if self.perfect_info:
+            global_tokens.extend([op_deck, op_hand_cards])
+        global_input = th.cat(global_tokens, dim=1)  # [bs, 30 or 42, emb_dim]
         
         all_entities = self.global_embedding(global_input)  # [bs, 30, emb_dim]
         state = self.state_embedding(all_entities).squeeze(1)  # [bs, emb_dim]

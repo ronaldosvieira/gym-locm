@@ -6,7 +6,11 @@ import torch as th
 import torch.nn as nn
 from gymnasium.spaces import Space
 
-from gym_locm.toolbox.networks.feature_extractors.base import LOCMFeaturesExtractor
+from gym_locm.toolbox.networks.feature_extractors.base import (
+    LOCMFeaturesExtractor,
+    is_perfect_info_space,
+    non_empty_card_mask,
+)
 from gym_locm.toolbox.networks.attention import SAB, PMA
 
 
@@ -29,6 +33,7 @@ class ZoneAttnFeaturesExtractor(LOCMFeaturesExtractor):
             features_dim=state_emb_dim
         )  # features_dim is used to calculate LSTM input size
         
+        self.perfect_info = is_perfect_info_space(observation_space)
         self._card_emb_dim = card_emb_dim
         self._creature_emb_dim = creature_emb_dim
         self._zone_emb_dim = zone_emb_dim
@@ -44,6 +49,10 @@ class ZoneAttnFeaturesExtractor(LOCMFeaturesExtractor):
             nn.Linear(card_dim, card_emb_dim), nn.ReLU(),
             nn.Linear(card_emb_dim, card_emb_dim), nn.ReLU(),
         )
+
+        if self.perfect_info:
+            deck_slots = observation_space["player_deck"].shape[0]
+            self.deck_pos_emb = nn.Parameter(th.randn(1, deck_slots, card_emb_dim) * 0.02)
 
         self.card_zone_embedding = nn.Sequential(
             SAB(card_emb_dim, zone_emb_dim, num_heads=4, ln=True),
@@ -72,7 +81,8 @@ class ZoneAttnFeaturesExtractor(LOCMFeaturesExtractor):
             ln=True
         )
         
-        state_input_dim = 2 * player_emb_dim + 2 * zone_emb_dim + 4 * lane_emb_dim
+        num_card_zones = 4 if self.perfect_info else 2
+        state_input_dim = 2 * player_emb_dim + num_card_zones * zone_emb_dim + 4 * lane_emb_dim
         self.state_embedding = nn.Sequential(
             nn.Linear(state_input_dim, state_emb_dim), nn.ReLU(),
             nn.Linear(state_emb_dim, state_emb_dim), nn.ReLU(),
@@ -101,23 +111,41 @@ class ZoneAttnFeaturesExtractor(LOCMFeaturesExtractor):
         )
         p, op = self.player_embedding(both_players).chunk(2, dim=0)
         
-        p_deck_cards = observations["player_deck"]
-        
-        # embedding of individual deck cards
-        p_deck_cards = self.card_embedding(p_deck_cards)
-        p_deck_cards = self.card_zone_embedding(p_deck_cards)
-        
-        # embedding of the whole deck
-        p_deck = self.card_zone_pool(p_deck_cards).squeeze(1)
+        if self.perfect_info:
+            raw_decks = th.cat(
+                (observations["player_deck"], observations["opponent_deck"]), dim=0
+            )
+            decks_emb = self.card_embedding(raw_decks) + self.deck_pos_emb * non_empty_card_mask(raw_decks)
+            decks_cards = self.card_zone_embedding(decks_emb)
+            decks_pooled = self.card_zone_pool(decks_cards).squeeze(1)
+            p_deck_cards, _ = decks_cards.chunk(2, dim=0)
+            p_deck, op_deck = decks_pooled.chunk(2, dim=0)
 
-        p_hand_cards = observations["player_hand"]
+            raw_hands = th.cat(
+                (observations["player_hand"], observations["opponent_hand"]), dim=0
+            )
+            hands_cards = self.card_zone_embedding(self.card_embedding(raw_hands))
+            hands_pooled = self.card_zone_pool(hands_cards).squeeze(1)
+            p_hand_cards, _ = hands_cards.chunk(2, dim=0)
+            p_hand, op_hand = hands_pooled.chunk(2, dim=0)
+        else:
+            p_deck_cards = observations["player_deck"]
+            
+            # embedding of individual deck cards
+            p_deck_cards = self.card_embedding(p_deck_cards)
+            p_deck_cards = self.card_zone_embedding(p_deck_cards)
+            
+            # embedding of the whole deck
+            p_deck = self.card_zone_pool(p_deck_cards).squeeze(1)
 
-        # embedding of individual hand cards
-        p_hand_cards = self.card_embedding(p_hand_cards)
-        p_hand_cards = self.card_zone_embedding(p_hand_cards)
-        
-        # embedding of the whole hand
-        p_hand = self.card_zone_pool(p_hand_cards).squeeze(1)
+            p_hand_cards = observations["player_hand"]
+
+            # embedding of individual hand cards
+            p_hand_cards = self.card_embedding(p_hand_cards)
+            p_hand_cards = self.card_zone_embedding(p_hand_cards)
+            
+            # embedding of the whole hand
+            p_hand = self.card_zone_pool(p_hand_cards).squeeze(1)
         
         # batch all 4 lanes [4 * bs, 3, creature_dim] through creature_embedding, SAB, and PMA at once
         all_lanes_in = th.cat((
@@ -138,12 +166,21 @@ class ZoneAttnFeaturesExtractor(LOCMFeaturesExtractor):
         p_lane0, p_lane1, op_lane0, op_lane1 = all_lanes_pooled.chunk(4, dim=0)
         
         # embedding of the whole state
-        state_input = th.cat((
-            p, op, 
-            p_deck, p_hand, 
-            p_lane0, p_lane1, 
-            op_lane0, op_lane1
-        ), dim=1)
+        if self.perfect_info:
+            state_input = th.cat((
+                p, op,
+                p_deck, p_hand,
+                op_deck, op_hand,
+                p_lane0, p_lane1,
+                op_lane0, op_lane1
+            ), dim=1)
+        else:
+            state_input = th.cat((
+                p, op, 
+                p_deck, p_hand, 
+                p_lane0, p_lane1, 
+                op_lane0, op_lane1
+            ), dim=1)
         state = self.state_embedding(state_input)
 
         embeddings = dict(

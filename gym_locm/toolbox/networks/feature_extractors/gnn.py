@@ -11,7 +11,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import gymnasium as gym
 
-from gym_locm.toolbox.networks.feature_extractors.base import LOCMFeaturesExtractor
+from gym_locm.toolbox.networks.feature_extractors.base import (
+    LOCMFeaturesExtractor,
+    is_perfect_info_space,
+    non_empty_card_mask,
+)
 from gym_locm.toolbox.networks.attention import MeanPool
 
 
@@ -55,6 +59,8 @@ class GNNFeaturesExtractor(LOCMFeaturesExtractor):
     ):
         super().__init__(observation_space, features_dim=features_dim, **kwargs)
 
+        self.perfect_info = is_perfect_info_space(observation_space)
+        self.num_nodes = 34 if self.perfect_info else 25
         self.hidden_dim = features_dim
         self.num_layers = num_layers
 
@@ -68,6 +74,10 @@ class GNNFeaturesExtractor(LOCMFeaturesExtractor):
         self.card_proj = nn.Linear(card_features, self.hidden_dim)
         self.creature_proj = nn.Linear(creature_features, self.hidden_dim)
 
+        if self.perfect_info:
+            deck_slots = observation_space["player_deck"].shape[0]
+            self.deck_pos_emb = nn.Parameter(th.randn(1, deck_slots, self.hidden_dim) * 0.02)
+
         # Learnable nodes for the two lanes
         self.lane0_node = nn.Parameter(th.randn(1, 1, self.hidden_dim))
         self.lane1_node = nn.Parameter(th.randn(1, 1, self.hidden_dim))
@@ -77,13 +87,15 @@ class GNNFeaturesExtractor(LOCMFeaturesExtractor):
         ])
 
         # Static structural adjacency (registered as buffer to avoid recomputation)
-        A_struct = th.zeros(25, 25)
+        A_struct = th.zeros(self.num_nodes, self.num_nodes)
         A_struct[2:17, 0] = 1   # Deck, Hand, P_Lanes belong to Player
         A_struct[17:23, 1] = 1  # Op_Lanes belong to Opponent
         A_struct[11:14, 23] = 1 # P_Lane0 in Lane0
         A_struct[17:20, 23] = 1 # Op_Lane0 in Lane0
         A_struct[14:17, 24] = 1 # P_Lane1 in Lane1
         A_struct[20:23, 24] = 1 # Op_Lane1 in Lane1
+        if self.perfect_info:
+            A_struct[25:34, 1] = 1  # Op_Deck (25) and Op_Hand (26:34) belong to Opponent
         A_struct = A_struct + A_struct.t()
         self.register_buffer("A_struct_static", A_struct)
 
@@ -113,7 +125,6 @@ class GNNFeaturesExtractor(LOCMFeaturesExtractor):
         p = self.player_proj(observations["player_stats"]).unsqueeze(1)  # [bs, 1, hidden]
         op = self.opponent_proj(observations["opponent_stats"]).unsqueeze(1) # [bs, 1, hidden]
 
-        deck = self.card_proj(observations["player_deck"]).mean(dim=1, keepdim=True) # [bs, 1, hidden]
         hand = self.card_proj(observations["player_hand"]) # [bs, 8, hidden]
 
         p_lane0 = self.creature_proj(observations["player_lane0"]) # [bs, 3, hidden]
@@ -124,26 +135,40 @@ class GNNFeaturesExtractor(LOCMFeaturesExtractor):
         lane0_emb = self.lane0_node.expand(bs, -1, -1) # [bs, 1, hidden]
         lane1_emb = self.lane1_node.expand(bs, -1, -1) # [bs, 1, hidden]
 
-        # Stack into [bs, 25, hidden]
-        X = th.cat([
-            p, op, deck, hand, p_lane0, p_lane1, op_lane0, op_lane1, lane0_emb, lane1_emb
-        ], dim=1)
+        if self.perfect_info:
+            def _embed_ordered_deck_node(raw_deck: th.Tensor) -> th.Tensor:
+                mask = non_empty_card_mask(raw_deck)
+                return (F.relu(self.card_proj(raw_deck) + self.deck_pos_emb) * mask).mean(dim=1, keepdim=True)
+
+            deck = _embed_ordered_deck_node(observations["player_deck"])
+            op_deck = _embed_ordered_deck_node(observations["opponent_deck"])
+            op_hand = self.card_proj(observations["opponent_hand"])
+            X = th.cat([
+                p, op, deck, hand, p_lane0, p_lane1, op_lane0, op_lane1, lane0_emb, lane1_emb,
+                op_deck, op_hand,
+            ], dim=1)
+        else:
+            deck = self.card_proj(observations["player_deck"]).mean(dim=1, keepdim=True) # [bs, 1, hidden]
+            # Stack into [bs, 25, hidden]
+            X = th.cat([
+                p, op, deck, hand, p_lane0, p_lane1, op_lane0, op_lane1, lane0_emb, lane1_emb
+            ], dim=1)
 
         action_mask = observations["action_mask"].float()
 
         # Build Adjacency Matrices
-        A_summon = th.zeros((bs, 25, 25), device=device)
+        A_summon = th.zeros((bs, self.num_nodes, self.num_nodes), device=device)
         mask_summon = action_mask[:, 1:17].view(bs, 8, 2)
         A_summon[:, 3:11, 23:25] = mask_summon
         A_summon = A_summon + A_summon.transpose(1, 2)
 
-        A_use = th.zeros((bs, 25, 25), device=device)
+        A_use = th.zeros((bs, self.num_nodes, self.num_nodes), device=device)
         mask_use = action_mask[:, 17:121].view(bs, 8, 13)
         A_use[:, 3:11, 1:2] = mask_use[:, :, 0:1] # Target opponent
         A_use[:, 3:11, 11:23] = mask_use[:, :, 1:13] # Target all creatures
         A_use = A_use + A_use.transpose(1, 2)
 
-        A_attack = th.zeros((bs, 25, 25), device=device)
+        A_attack = th.zeros((bs, self.num_nodes, self.num_nodes), device=device)
         mask_attack = action_mask[:, 121:145].view(bs, 6, 4)
         A_attack[:, 11:14, 1:2] = mask_attack[:, 0:3, 0:1]
         A_attack[:, 11:14, 17:20] = mask_attack[:, 0:3, 1:4]

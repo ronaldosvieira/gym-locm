@@ -19,7 +19,25 @@ and can only be paired with SimpleLOCMNetwork.
 """
 
 from abc import abstractmethod
+import torch as th
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
+
+
+def is_perfect_info_space(observation_space) -> bool:
+    """Return True when observation_space includes both opponent hidden-zone keys."""
+    spaces = getattr(observation_space, "spaces", None) or {}
+    has_hand = "opponent_hand" in spaces
+    has_deck = "opponent_deck" in spaces
+    if has_hand != has_deck:
+        raise ValueError(
+            "observation_space must contain both 'opponent_hand' and 'opponent_deck' or neither."
+        )
+    return has_hand
+
+
+def non_empty_card_mask(cards: th.Tensor) -> th.Tensor:
+    """Return binary mask [bs, n, 1] marking non-padded card slots."""
+    return (cards.abs().sum(dim=-1, keepdim=True) > 0).to(cards.dtype)
 
 
 class LOCMFeaturesExtractor(BaseFeaturesExtractor):

@@ -9,7 +9,11 @@ import torch as th
 import torch.nn as nn
 import gymnasium as gym
 
-from gym_locm.toolbox.networks.feature_extractors.base import LOCMFeaturesExtractor
+from gym_locm.toolbox.networks.feature_extractors.base import (
+    LOCMFeaturesExtractor,
+    is_perfect_info_space,
+    non_empty_card_mask,
+)
 
 
 class DeepSetsFeaturesExtractor(LOCMFeaturesExtractor):
@@ -28,9 +32,11 @@ class DeepSetsFeaturesExtractor(LOCMFeaturesExtractor):
         lane_emb_dim: int = 64,
         state_emb_dim: int = 128,
     ):
+        perfect_info = is_perfect_info_space(observation_space)
+        num_card_zones = 4 if perfect_info else 2
         state_input_dim = (
             2 * player_emb_dim
-            + 2 * zone_emb_dim
+            + num_card_zones * zone_emb_dim
             + 4 * lane_emb_dim
         )
 
@@ -38,6 +44,8 @@ class DeepSetsFeaturesExtractor(LOCMFeaturesExtractor):
             observation_space,
             features_dim=state_emb_dim
         )  # features_dim is used to calculate LSTM input size
+
+        self.perfect_info = perfect_info
 
         self._card_emb_dim = card_emb_dim
         self._zone_emb_dim = zone_emb_dim
@@ -54,6 +62,10 @@ class DeepSetsFeaturesExtractor(LOCMFeaturesExtractor):
             nn.Linear(card_dim, card_emb_dim), nn.ReLU(),
             nn.Linear(card_emb_dim, card_emb_dim), nn.ReLU(),
         )
+
+        if self.perfect_info:
+            deck_slots = observation_space["player_deck"].shape[0]
+            self.deck_pos_emb = nn.Parameter(th.randn(1, deck_slots, card_emb_dim) * 0.02)
 
         self.card_zone_embedding = nn.Sequential(
             nn.Linear(card_emb_dim, zone_emb_dim), nn.ReLU(),
@@ -94,23 +106,40 @@ class DeepSetsFeaturesExtractor(LOCMFeaturesExtractor):
         p = self.player_embedding(observations["player_stats"])
         op = self.player_embedding(observations["opponent_stats"])
 
-        p_deck_cards = observations["player_deck"]
+        if self.perfect_info:
+            def _embed_ordered_deck(raw_deck: th.Tensor) -> tuple[th.Tensor, th.Tensor]:
+                h = self.card_embedding[:2](raw_deck) + self.deck_pos_emb * non_empty_card_mask(raw_deck)
+                cards = self.card_embedding[2:](h)
+                return cards, self.card_zone_embedding(cards.sum(dim=1))
 
-        # embedding of individual deck cards
-        p_deck_cards = self.card_embedding(p_deck_cards)
+            p_deck_cards, p_deck = _embed_ordered_deck(observations["player_deck"])
+            _, op_deck = _embed_ordered_deck(observations["opponent_deck"])
 
-        # embedding of the whole deck
-        p_deck = p_deck_cards.sum(dim=1)
-        p_deck = self.card_zone_embedding(p_deck)
+            both_hands = th.cat(
+                (observations["player_hand"], observations["opponent_hand"]), dim=0
+            )
+            hands_cards = self.card_embedding(both_hands)
+            hands_pooled = self.card_zone_embedding(hands_cards.sum(dim=1))
+            p_hand_cards, _ = hands_cards.chunk(2, dim=0)
+            p_hand, op_hand = hands_pooled.chunk(2, dim=0)
+        else:
+            p_deck_cards = observations["player_deck"]
 
-        p_hand_cards = observations["player_hand"]
+            # embedding of individual deck cards
+            p_deck_cards = self.card_embedding(p_deck_cards)
 
-        # embedding of individual hand cards
-        p_hand_cards = self.card_embedding(p_hand_cards)
+            # embedding of the whole deck
+            p_deck = p_deck_cards.sum(dim=1)
+            p_deck = self.card_zone_embedding(p_deck)
 
-        # embedding of the whole hand
-        p_hand = p_hand_cards.sum(dim=1)
-        p_hand = self.card_zone_embedding(p_hand)
+            p_hand_cards = observations["player_hand"]
+
+            # embedding of individual hand cards
+            p_hand_cards = self.card_embedding(p_hand_cards)
+
+            # embedding of the whole hand
+            p_hand = p_hand_cards.sum(dim=1)
+            p_hand = self.card_zone_embedding(p_hand)
 
         p_lane0_creatures = observations["player_lane0"]
 
@@ -149,12 +178,21 @@ class DeepSetsFeaturesExtractor(LOCMFeaturesExtractor):
         op_lane1 = self.lane_embedding(op_lane1)
 
         # embedding of the whole state
-        state_input = th.cat((
-            p, op,
-            p_deck, p_hand,
-            p_lane0, p_lane1,
-            op_lane0, op_lane1
-        ), dim=1)
+        if self.perfect_info:
+            state_input = th.cat((
+                p, op,
+                p_deck, p_hand,
+                op_deck, op_hand,
+                p_lane0, p_lane1,
+                op_lane0, op_lane1
+            ), dim=1)
+        else:
+            state_input = th.cat((
+                p, op,
+                p_deck, p_hand,
+                p_lane0, p_lane1,
+                op_lane0, op_lane1
+            ), dim=1)
         state = self.state_embedding(state_input)
 
         embeddings = dict(
